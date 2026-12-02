@@ -34,8 +34,8 @@ const git = args => execFileSync("git", ["--no-optional-locks", "-c", "core.fsmo
 git(["init", "-q"]); git(["add", "README.md", "AGENTS.md", ".claude/settings.json", "hook-probe.cjs"]);
 git(["-c", "user.name=Agent Relay Test", "-c", "user.email=relay-test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "Disposable proof fixture"]);
 writeFileSync(policy, JSON.stringify({ version: 2, cli_paths: { claude: binary }, projects: [
-  { id: "proof", root: project, agents: [{ id: "claude-reviewer", target: "claude", role: "reviewer", can_write: false }] },
-  { id: "other", root: other, agents: [{ id: "claude-reviewer", target: "claude", role: "reviewer", can_write: false }] }
+  { id: "proof", root: project, agents: [{ id: "claude-reviewer", target: "claude", role: "reviewer", auth_method: "claude.ai", can_write: false }] },
+  { id: "other", root: other, agents: [{ id: "claude-reviewer", target: "claude", role: "reviewer", auth_method: "claude.ai", can_write: false }] }
 ] }), { mode: 0o600 });
 const report = { started_at: new Date().toISOString(), transport: "stdio", host: "codex", real_provider: "claude", tmux_used: false, grok_used: false, results: [] };
 const client = new Client({ name: "relay-standalone-live-proof", version: "0.2.1" });
@@ -54,7 +54,7 @@ try {
   const first = await call("Read README.md and AGENTS.md. Return the verification marker from README.md and a one-sentence summary of the instructions. Do not edit or delegate.");
   assert.equal(first.isError, false, JSON.stringify(first));
   const receipt = first.structuredContent;
-  assert.equal(receipt.relay_version, "0.3.0"); assert.equal(receipt.exit_code, 0);
+  assert.equal(receipt.relay_version, "0.4.0"); assert.equal(receipt.exit_code, 0);
   assert.equal(receipt.session_bound, true); assert.equal(receipt.write_effective, false);
   assert.ok(receipt.session_id); assert.ok(receipt.answer.includes(marker));
   assert.equal(existsSync(hookMarker), false, "Project startup hook executed in read-only delegation");

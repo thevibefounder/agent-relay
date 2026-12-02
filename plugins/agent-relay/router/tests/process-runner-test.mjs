@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { fixtureCli } from "./fixture-cli.mjs";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -10,18 +11,16 @@ import { runProcess } from "../src/process-runner.mjs";
 const fake = fileURLToPath(new URL("./fake-cli.mjs", import.meta.url));
 const temporary = mkdtempSync(join(tmpdir(), "agent-relay-process-test-"));
 
-const utf8 = await runProcess(process.execPath, [fake], temporary, {
+const utf8 = await runProcess(process.execPath, [fixtureCli(temporary, fake, { mode: "raw-utf8" })], temporary, {
   timeoutMilliseconds: 5_000,
-  env: { ...process.env, AGENT_RELAY_FAKE_MODE: "raw-utf8" },
   maxOutputBytes: 2 * 1024 * 1024
 });
 assert.equal(utf8.stdout, "🙂漢字".repeat(20_000));
 
 await assertTerminated("timeout", async (pidFile) => {
   await assert.rejects(
-    runProcess(process.execPath, [fake], temporary, {
+    runProcess(process.execPath, [fixtureCli(temporary, fake, { mode: "hang", pidFile })], temporary, {
       timeoutMilliseconds: 100,
-      env: { ...process.env, AGENT_RELAY_FAKE_MODE: "hang", AGENT_RELAY_FAKE_PID_FILE: pidFile }
     }),
     /exceeded 1 seconds/i
   );
@@ -29,19 +28,17 @@ await assertTerminated("timeout", async (pidFile) => {
 
 await assertTerminated("cancellation", async (pidFile) => {
   const controller = new AbortController();
-  const running = runProcess(process.execPath, [fake], temporary, {
+  const running = runProcess(process.execPath, [fixtureCli(temporary, fake, { mode: "hang", pidFile })], temporary, {
     timeoutMilliseconds: 5_000,
     signal: controller.signal,
-    env: { ...process.env, AGENT_RELAY_FAKE_MODE: "hang", AGENT_RELAY_FAKE_PID_FILE: pidFile }
   });
   setTimeout(() => controller.abort(), 100);
   await assert.rejects(running, /cancelled by the host/i);
 });
 
 await assert.rejects(
-  runProcess(process.execPath, [fake], temporary, {
+  runProcess(process.execPath, [fixtureCli(temporary, fake, { mode: "overflow" })], temporary, {
     timeoutMilliseconds: 5_000,
-    env: { ...process.env, AGENT_RELAY_FAKE_MODE: "overflow" },
     maxOutputBytes: 1_024
   }),
   /output exceeded 1024 bytes/i
@@ -52,10 +49,9 @@ await assert.rejects(
 for (const trigger of ["timeout", "cancellation"]) {
   const pidFile = join(temporary, `parent-exits-${trigger}.json`);
   const controller = new AbortController();
-  const running = runProcess(process.execPath, [fake], temporary, {
+  const running = runProcess(process.execPath, [fixtureCli(temporary, fake, { mode: "exit-on-term", pidFile })], temporary, {
     timeoutMilliseconds: trigger === "timeout" ? 300 : 5000,
     signal: controller.signal,
-    env: { ...process.env, AGENT_RELAY_FAKE_MODE: "exit-on-term", AGENT_RELAY_FAKE_PID_FILE: pidFile }
   });
   if (trigger === "cancellation") setTimeout(() => controller.abort(), 300);
   await assert.rejects(running, /exceeded|cancelled/);

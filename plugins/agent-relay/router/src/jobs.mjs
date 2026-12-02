@@ -1,8 +1,12 @@
 import { spawnSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
-import { lstatSync, mkdirSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { dirname } from "node:path";
+
+import { jobStore } from "./job-store.mjs";
+import { writeCheckpoint } from "./stepledger.mjs";
+import { lockCheckout } from "./writer-lock.mjs";
+import { assertSessionBinding } from "./session-store.mjs";
+export { lockCheckout } from "./writer-lock.mjs";
 
 const MAX_JOBS = 64;
 
@@ -16,19 +20,30 @@ export function createJobs(run) {
   }
 
   function start({ identity, mode, task, previousId }) {
+    const store = identity.stepLedgerCli && jobStore(dirname(identity.sessionsDirectory), identity.projectId, identity.root, identity.host);
     let session;
     let previous;
     if (previousId) {
-      previous = get(previousId);
+      previous = jobs.get(previousId);
+      if (!previous && store) {
+        const saved = store.recover(previousId);
+        previous = { receipt: saved.receipt, identity: saved.binding, finished: true };
+      }
+      if (!previous) throw new Error("Unknown job ID in this Relay connection.");
+      if (previous.store && !store) throw new Error("Job recovery is disabled for this project.");
+      if (identity.appFact || previous.identity.appFact) throw new Error("Start a fresh review for an app fact. Fact-bearing sessions cannot be continued.");
       const result = previous.receipt;
-      if (result.status !== "completed" || !result.session_bound || !result.session_id) {
+      if (previous.receipt.recovery_error || !previous.finished || result.status !== "completed" || !result.session_bound || !result.session_id) {
         throw new Error("Only a completed job with a bound session can be continued.");
       }
       if (previous.identity.root !== identity.root || previous.identity.agentId !== identity.agentId ||
-          previous.identity.target !== identity.target || result.mode !== mode) {
+          previous.identity.target !== identity.target || previous.identity.authMethod !== identity.authMethod || previous.identity.model !== identity.model || result.mode !== mode) {
         throw new Error("Continue with the same project, agent and mode.");
       }
       session = result.session_id;
+      // Reject obsolete or mismatched provider sessions before recording a
+      // continuation claim, acquiring a writer lock, or checkpointing.
+      assertSessionBinding(identity.sessionsDirectory, session, identity);
       if ([...jobs.values()].some((job) => !job.finished && job.session === session &&
           job.identity.target === identity.target)) {
         throw new Error("This agent session already has a follow-up in progress.");
@@ -43,62 +58,142 @@ export function createJobs(run) {
     const id = randomUUID();
     const release = mode === "edit" ? lockCheckout(identity.root, id) : undefined;
     const controller = new AbortController();
-    const before = release ? gitSnapshot(identity.root) : undefined;
+    let before;
+    try { before = release ? gitSnapshot(identity.root) : undefined; }
+    catch (error) {
+      release?.();
+      throw error;
+    }
+    const started = Date.now();
     const job = {
-      identity,
+      started, lastActivity: started,
+      identity, store,
       controller,
       session,
       finished: false,
-      receipt: { job_id: id, status: "running", agent: identity.target, mode, project_root: identity.root }
+      receipt: { job_id: id, started_at: new Date(started).toISOString(), status: "running", agent: identity.target, mode, project_root: identity.root,
+        ...(identity.model && { model: identity.model }) }
     };
-    const initialReceipt = job.receipt;
+    const initialReceipt = snapshot(job);
+    try {
+      if (store) {
+        store.start(initialReceipt, identity);
+        if (previousId) store.claim(previousId, id);
+      }
+    } catch (error) {
+      release?.();
+      throw error;
+    }
     jobs.set(id, job);
     if (previous) previous.continuing = true;
     job.done = (async () => {
+      let startedCheckpoint = false;
       try {
-        const result = await run(identity, mode, task, session, controller.signal);
+        if (identity.stepLedgerCli) {
+          for (const phase of ["start", "started"]) {
+            const checkpoint = await writeCheckpoint(identity, id, mode, phase);
+            job.receipt.checkpoint = checkpoint;
+            if (checkpoint.status !== "saved") throw new Error("StepLedger could not confirm the checkpoint before dispatch.");
+          }
+          startedCheckpoint = true;
+          controller.signal.throwIfAborted();
+        }
+        const result = await run(identity, mode, task, session, controller.signal, () => { job.lastActivity = Date.now(); });
         job.receipt = {
           ...job.receipt,
-          status: result.ok ? "completed" : result.permission_denials?.length ? "blocked" : "failed",
+          status: controller.signal.aborted && !result.ok ? "cancelled" : result.ok ? "completed" : result.permission_denials?.length ? "blocked" : "failed",
           answer: result.answer,
+          ...(result.auth_status && { auth_status: result.auth_status }),
           exit_code: result.exit_code,
           stderr: result.stderr,
-          model: result.model,
+          model: result.model ?? identity.model,
           session_id: result.session_id,
           session_bound: result.session_bound,
+          can_continue: Boolean(result.ok && result.session_bound && !identity.appFact),
           session_binding_error: result.session_binding_error,
           permission_denials: result.permission_denials
         };
       } catch (error) {
         job.receipt = {
           ...job.receipt,
-          status: controller.signal.aborted ? "cancelled" : "failed",
+          status: controller.signal.aborted ? "cancelled" : error.workerOutcomeUnknown ? "unknown" : "failed",
+          can_continue: false,
           error: error.message
         };
       } finally {
+        // Do not expose a worker result as terminal while cleanup and the
+        // durable terminal checkpoint are still in progress.
+        job.finalizing = true;
         if (release) {
           job.receipt.git_before = before;
-          job.receipt.git_after = gitSnapshot(identity.root);
-          job.receipt.inspect_worktree = job.receipt.status !== "completed";
-          try { release(); }
-          catch (error) { job.receipt.lock_error = error.message; }
+          try { job.receipt.git_after = gitSnapshot(identity.root); }
+          catch { job.receipt.git_after = { error: "Git snapshot failed during finalization." }; }
+          job.receipt.inspect_worktree = job.receipt.status !== "completed" || Boolean(job.receipt.git_after.error);
+        }
+        if (startedCheckpoint && job.receipt.status !== "unknown") {
+          try { job.receipt.checkpoint = await writeCheckpoint(identity, id, mode, job.receipt.status); }
+          catch { job.receipt.checkpoint = { status: "unconfirmed" }; }
+          if (job.receipt.checkpoint.status !== "saved") {
+            job.receipt.status = "unknown";
+            job.receipt.can_continue = false;
+            if (release) job.receipt.inspect_worktree = true;
+          }
+        }
+        let saved = true;
+        job.lastActivity = Date.now();
+        job.finished = true;
+        if (store) {
+          // Persist the terminal result before giving another editor the claim.
+          // Recovery treats any remaining writer lock as unknown.
+          job.finalizing = false;
+          try { store.finish(snapshot(job)); }
+          catch {
+            saved = false;
+            job.receipt.status = "unknown";
+            job.receipt.can_continue = false;
+            job.receipt.recovery_error = "Final receipt could not be confirmed in local recovery storage.";
+            if (release) job.receipt.inspect_worktree = true;
+          }
+          job.finalizing = true;
+        }
+        if (release && saved) {
+          try {
+            release();
+            if (store) store.released(id);
+          }
+          catch (error) {
+            job.receipt.lock_error = error.message;
+            job.receipt.status = "unknown";
+            job.receipt.can_continue = false;
+            job.receipt.inspect_worktree = true;
+          }
         }
         if (previous) previous.continuing = false;
-        job.finished = true;
+        job.finalizing = false;
       }
-      return job.receipt;
+      return snapshot(job);
     })();
     return initialReceipt;
   }
 
-  async function result(id, waitSeconds, signal) {
-    const job = get(id);
-    if (job.finished || !waitSeconds || signal?.aborted) return job.receipt;
+  function snapshot(job) {
+    return { ...job.receipt, ...(job.finalizing && { status: "running" }), last_activity_at: new Date(job.lastActivity).toISOString(),
+      elapsed_ms: (job.finished ? job.lastActivity : Date.now()) - job.started };
+  }
+
+  async function result(id, waitSeconds, signal, recover, expectedRoot) {
+    const job = jobs.get(id);
+    if (!job) {
+      if (recover) return recover(id);
+      throw new Error("Unknown job ID in this Relay connection.");
+    }
+    if (expectedRoot !== undefined && expectedRoot !== job.identity.root) throw new Error("Expected project root does not match the job.");
+    if (job.finished || !waitSeconds || signal?.aborted) return snapshot(job);
     return new Promise((resolve) => {
       const finish = () => {
         clearTimeout(timer);
         signal?.removeEventListener("abort", finish);
-        resolve(job.receipt);
+        resolve(snapshot(job));
       };
       const timer = setTimeout(finish, waitSeconds * 1000);
       signal?.addEventListener("abort", finish, { once: true });
@@ -108,34 +203,14 @@ export function createJobs(run) {
 
   function cancel(id) {
     const job = get(id);
-    if (!job.finished) {
+    if (!job.finished && !job.finalizing) {
       job.receipt = { ...job.receipt, status: "cancelling" };
       job.controller.abort();
     }
-    return job.receipt;
+    return snapshot(job);
   }
 
   return { start, result, cancel };
-}
-
-export function lockCheckout(root, jobId) {
-  const temporary = process.platform === "win32" ? tmpdir() : "/tmp";
-  const directory = join(realpathSync.native(temporary), `agent-relay-writers-${process.getuid?.() ?? "local"}`);
-  try { mkdirSync(directory, { mode: 0o700 }); }
-  catch (error) { if (error.code !== "EEXIST") throw error; }
-  const stats = lstatSync(directory);
-  if (!stats.isDirectory() || (process.platform !== "win32" &&
-      ((stats.mode & 0o077) !== 0 || stats.uid !== process.getuid()))) {
-    throw new Error("Agent Relay writer lock directory must be private.");
-  }
-  const path = join(directory, createHash("sha256").update(root).digest("hex"));
-  try {
-    writeFileSync(path, JSON.stringify({ job_id: jobId, relay_pid: process.pid }), { mode: 0o600, flag: "wx" });
-  } catch (error) {
-    if (error.code === "EEXIST") throw new Error(`This checkout already has an Agent Relay writer. Lock: ${path}`);
-    throw error;
-  }
-  return () => unlinkSync(path);
 }
 
 function gitSnapshot(root) {

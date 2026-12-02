@@ -18,18 +18,20 @@ export function assertSessionBinding(directory, sessionId, identity) {
   compareBinding(stored, sessionId, identity);
 }
 
-export function recordSessionBinding(directory, sessionId, identity) {
+export function recordSessionBinding(directory, sessionId, identity, { requireNew = false } = {}) {
   validateSessionId(sessionId);
   ensureStore(directory);
   const path = sessionPath(directory, sessionId);
   const temporary = join(directory, `.binding-${process.pid}-${randomUUID()}.tmp`);
   const binding = {
-    version: 1,
+    version: 2,
     session_id: sessionId,
     project_id: identity.projectId,
     agent_id: identity.agentId,
     target: identity.target,
-    root: identity.root
+    root: identity.root,
+    auth_method: identity.authMethod ?? null,
+    model: identity.model ?? null
   };
   try {
     writeFileSync(temporary, `${JSON.stringify(binding, null, 2)}\n`, { mode: 0o600, flag: "wx" });
@@ -37,6 +39,7 @@ export function recordSessionBinding(directory, sessionId, identity) {
     linkSync(temporary, path);
   } catch (error) {
     if (error?.code !== "EEXIST") throw error;
+    if (requireNew) throw new Error("Provider returned an already-bound conversation for a new review.");
     compareBinding(readBinding(path), sessionId, identity);
   } finally {
     try { unlinkSync(temporary); } catch { /* Best-effort cleanup; the published binding is authoritative. */ }
@@ -74,7 +77,12 @@ function readBinding(path) {
     throw new Error("session binding must not be accessible by group or world");
   }
   const binding = JSON.parse(readFileSync(path, "utf8"));
-  if (!binding || binding.version !== 1 || typeof binding.session_id !== "string") {
+  if (binding?.version === 1) {
+    throw new Error("Legacy session binding does not record the login route and model; inspect the original receipt and start a fresh session.");
+  }
+  if (!binding || binding.version !== 2 || typeof binding.session_id !== "string" ||
+      !(binding.auth_method === null || typeof binding.auth_method === "string") ||
+      !(binding.model === null || typeof binding.model === "string")) {
     throw new Error("session binding is invalid");
   }
   return binding;
@@ -86,7 +94,9 @@ function compareBinding(stored, sessionId, identity) {
     project_id: identity.projectId,
     agent_id: identity.agentId,
     target: identity.target,
-    root: identity.root
+    root: identity.root,
+    auth_method: identity.authMethod ?? null,
+    model: identity.model ?? null
   };
   for (const [key, value] of Object.entries(expected)) {
     if (stored[key] !== value) throw new Error(`session_id is bound to a different ${key}`);

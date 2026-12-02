@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 
+import { fixtureCli } from "./fixture-cli.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -27,7 +28,8 @@ writeFileSync(config, `${JSON.stringify({
     id: "project",
     root: project,
     agents: ["claude", "codex", "grok", "muse"].map((target) => ({
-      id: `${target}-project`, target, role: target === "codex" ? "implementer" : "reviewer", can_write: false
+      id: `${target}-project`, target, role: target === "codex" ? "implementer" : "reviewer", can_write: false,
+      ...(target === "codex" ? { auth_method: "chatgpt", model: "gpt-6.2-astra" } : target === "claude" ? { auth_method: "claude.ai" } : {})
     }))
   }]
 })}\n`, { mode: 0o600 });
@@ -36,9 +38,7 @@ const dangerousPrompt = "--dangerously-bypass-approvals-and-sandbox\n- still ord
 for (const agent of ["claude", "codex", "grok", "muse"]) {
   const capture = join(temporary, `${agent}.json`);
   const { client, transport } = await connect(agent, {
-    AGENT_RELAY_FAKE_MODE: "echo",
-    AGENT_RELAY_FAKE_AGENT: agent,
-    AGENT_RELAY_FAKE_CAPTURE: capture
+    capture
   });
   try {
     const listed = await client.listTools();
@@ -65,7 +65,7 @@ for (const agent of ["claude", "codex", "grok", "muse"]) {
       assert.equal(captured.args.includes("--restricted"), false, "restricted breaks authentication on affected Claude installations");
       assert.ok(captured.args.includes("--tools=Read,Glob,Grep"));
       assert.equal(captured.args[captured.args.indexOf("--setting-sources") + 1], "user");
-      assert.equal(captured.args[captured.args.indexOf("--permission-mode") + 1], "plan");
+      assert.equal(captured.args[captured.args.indexOf("--permission-mode") + 1], "dontAsk");
       assert.equal(captured.args[captured.args.indexOf("--permission-prompts") + 1], "none");
       for (const flag of ["--strict-mcp-config", "--safe-mode"]) assert.ok(captured.args.includes(flag));
     }
@@ -87,7 +87,7 @@ for (const agent of ["claude", "codex", "grok", "muse"]) {
 }
 
 {
-  const { client, transport } = await connect("grok", { AGENT_RELAY_FAKE_MODE: "echo", AGENT_RELAY_FAKE_AGENT: "grok" });
+  const { client, transport } = await connect("grok");
   try {
     const invalid = await client.callTool({ name: "delegate_to_grok", arguments: { project_id: "project", agent_id: "grok-project", prompt: "safe", session_id: "--always-approve" } });
     assert.equal(invalid.isError, true);
@@ -100,9 +100,7 @@ for (const agent of ["claude", "codex", "grok", "muse"]) {
 {
   const pidFile = join(temporary, "cancel-pids.json");
   const { client, transport } = await connect("codex", {
-    AGENT_RELAY_FAKE_MODE: "hang",
-    AGENT_RELAY_FAKE_AGENT: "codex",
-    AGENT_RELAY_FAKE_PID_FILE: pidFile
+    mode: "hang", pidFile
   });
   const controller = new AbortController();
   try {
@@ -110,7 +108,10 @@ for (const agent of ["claude", "codex", "grok", "muse"]) {
       { name: "delegate_to_codex", arguments: { project_id: "project", agent_id: "codex-project", prompt: "wait", timeout_seconds: 15 } },
       { signal: controller.signal, timeout: 5_000 }
     );
-    setTimeout(() => controller.abort(), 150);
+    const until = Date.now() + 4000;
+    while (!existsSync(pidFile) && Date.now() < until) await delay(20);
+    assert.ok(existsSync(pidFile), "provider did not start after authentication");
+    controller.abort();
     await assert.rejects(call, /abort|cancel/i);
     await delay(1_300);
     const pids = JSON.parse(readFileSync(pidFile, "utf8"));
@@ -130,11 +131,9 @@ if (canInspectProcessTree()) {
       ...cleanEnvironment(process.env),
       HOME: fakeHome,
       AGENT_RELAY_CONFIG: config,
-      CODEX_CLI_PATH: nestedProbe,
-      AGENT_RELAY_NESTED_SERVER: server,
-      AGENT_RELAY_NESTED_FAKE_CLI: fake,
-      AGENT_RELAY_NESTED_PROJECT: project,
-      AGENT_RELAY_NESTED_CONFIG: config
+      CODEX_CLI_PATH: fixtureCli(temporary, nestedProbe, {
+        nestedServer: server, fakeCli: fixtureCli(temporary, fake, { agent: "claude" }), project, config
+      })
     }
   });
   await client.connect(transport);
@@ -151,15 +150,13 @@ if (canInspectProcessTree()) {
 
 process.stdout.write("Agent Relay argv isolation, annotations, CLI hardening, and MCP cancellation tests passed.\n");
 
-async function connect(agent, overrides) {
+async function connect(agent, settings) {
   const environmentName = `${agent.toUpperCase()}_CLI_PATH`;
   const env = {
     ...cleanEnvironment(process.env),
     HOME: fakeHome,
     AGENT_RELAY_CONFIG: config,
-    [environmentName]: fake,
-    AGENT_RELAY_FAKE_SESSION_ID: `safe-${agent}:1`,
-    ...overrides
+    [environmentName]: fixtureCli(temporary, fake, { agent, sessionId: `safe-${agent}:1`, ...settings })
   };
   const client = new Client({ name: "agent-relay-hardening", version: "0.1.0" });
   const transport = new StdioClientTransport({ command: process.execPath, args: [server, "--target", agent], env });

@@ -1,18 +1,28 @@
 #!/usr/bin/env node
 
+import { fixtureSettings } from "./fixture-cli.mjs";
 import { spawn } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 
-const mode = process.env.AGENT_RELAY_FAKE_MODE ?? "echo";
-const agent = process.env.AGENT_RELAY_FAKE_AGENT ?? "codex";
+const settings = fixtureSettings();
+const mode = settings.mode ?? "echo";
+const agent = settings.agent ?? "codex";
+if (process.argv.slice(2).join(" ") === "login status") {
+  console.log("Logged in using ChatGPT");
+  process.exit(0);
+}
+if (agent === "claude" && process.argv.includes("auth") && process.argv.includes("status")) {
+  console.log(JSON.stringify({ loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty" }));
+  process.exit(0);
+}
 
 if (mode === "hang" || mode === "exit-on-term") {
   if (mode === "hang") process.on("SIGTERM", () => {});
   const descendant = spawn(process.execPath, ["-e", "process.on('SIGTERM',()=>{});setInterval(()=>{},1000)"], {
     stdio: ["ignore", "inherit", "inherit"]
   });
-  if (process.env.AGENT_RELAY_FAKE_PID_FILE) {
-    writeFileSync(process.env.AGENT_RELAY_FAKE_PID_FILE, JSON.stringify({ parent: process.pid, descendant: descendant.pid }));
+  if (settings.pidFile) {
+    writeFileSync(settings.pidFile, JSON.stringify({ parent: process.pid, descendant: descendant.pid }));
   }
   setInterval(() => {}, 1_000);
 } else if (mode === "raw-utf8") {
@@ -29,13 +39,13 @@ if (mode === "hang" || mode === "exit-on-term") {
   const stdin = await readStdin();
   const promptFile = optionValue("--prompt-file");
   const prompt = promptFile ? readFileSync(promptFile, "utf8") : stdin;
-  if (process.env.AGENT_RELAY_FAKE_CAPTURE) {
-    writeFileSync(process.env.AGENT_RELAY_FAKE_CAPTURE, JSON.stringify({ args: process.argv.slice(2), stdin, prompt }));
+  if (settings.capture) {
+    writeFileSync(settings.capture, JSON.stringify({ args: process.argv.slice(2), stdin, prompt }));
   }
-  if (process.env.AGENT_RELAY_FAKE_DELAY) {
-    await new Promise((resolve) => setTimeout(resolve, Number(process.env.AGENT_RELAY_FAKE_DELAY)));
+  if (settings.delay) {
+    await new Promise((resolve) => setTimeout(resolve, Number(settings.delay)));
   }
-  emitResult(agent, process.env.AGENT_RELAY_FAKE_ANSWER ?? "ok");
+  emitResult(agent, settings.answer ?? "ok");
 }
 
 function optionValue(name) {
@@ -50,7 +60,7 @@ async function readStdin() {
 }
 
 function emitResult(name, answer) {
-  const sessionId = process.env.AGENT_RELAY_FAKE_SESSION_ID ?? "fake-session";
+  const sessionId = settings.sessionId ?? "fake-session";
   if (name === "claude") {
     process.stdout.write(`${JSON.stringify({ session_id: sessionId, result: answer, is_error: false })}\n`);
   } else if (name === "codex") {

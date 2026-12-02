@@ -23,6 +23,7 @@ await Promise.all(Array.from({ length: 8 }, () => runWorker(worker, directory, "
 assertSessionBinding(directory, "concurrent-session", identity);
 const path = bindingPath(directory, "concurrent-session");
 assert.equal(JSON.parse(readFileSync(path, "utf8")).agent_id, "codex-project");
+assert.equal(JSON.parse(readFileSync(path, "utf8")).version, 2);
 if (process.platform !== "win32") {
   assert.equal(lstatSync(directory).mode & 0o777, 0o700);
   assert.equal(lstatSync(path).mode & 0o777, 0o600);
@@ -30,6 +31,15 @@ if (process.platform !== "win32") {
 
 assert.throws(() => recordSessionBinding(directory, { invalid: true }, identity), /invalid session_id/i);
 assert.throws(() => assertSessionBinding(directory, "concurrent-session", { ...identity, agentId: "other" }), /different agent_id/i);
+const bound = { ...identity, authMethod: "chatgpt", model: "gpt-6.2-astra" };
+recordSessionBinding(directory, "bound-session", bound);
+assertSessionBinding(directory, "bound-session", bound);
+assert.throws(() => assertSessionBinding(directory, "bound-session", { ...bound, authMethod: "other" }), /different auth_method/i);
+assert.throws(() => assertSessionBinding(directory, "bound-session", { ...bound, model: "gpt-other" }), /different model/i);
+assert.throws(() => assertSessionBinding(directory, "concurrent-session", bound), /different auth_method/i);
+const oldPath = bindingPath(directory, "old-session");
+writeFileSync(oldPath, JSON.stringify({ version: 1, session_id: "old-session", project_id: identity.projectId, agent_id: identity.agentId, target: identity.target, root: identity.root }), { mode: 0o600 });
+assert.throws(() => assertSessionBinding(directory, "old-session", bound), /Legacy session binding.*start a fresh session/i);
 
 if (process.platform !== "win32") {
   const insecureDirectory = join(temporary, "insecure");

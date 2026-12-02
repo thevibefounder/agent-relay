@@ -1,5 +1,6 @@
+import { fixtureCli } from "./fixture-cli.mjs";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,14 +17,61 @@ mkdirSync(project);
 mkdirSync(policy, { mode: 0o700 });
 writeFileSync(config, JSON.stringify({
   version: 2, projects: [{ id: "workspace", root: project, agents: ["claude", "codex"].map((target) => ({
-    id: target, target, role: "collaborator", can_write: true
+    id: target, target, role: "collaborator", can_write: true,
+    ...(target === "codex" ? { auth_method: "chatgpt", model: "gpt-6.2-astra" } : { auth_method: "claude.ai" })
   })) }]
 }), { mode: 0o600 });
 
+const antigravity = { id: "antigravity", target: "antigravity", role: "reviewer", can_write: false, model: "gemini-test" };
+const enabled = JSON.parse(readFileSync(config, "utf8"));
+enabled.cli_paths = { antigravity: fixtureCli(temporary, fileURLToPath(new URL("./fake-agy.mjs", import.meta.url)), { probe: config + ".probe" }) };
+enabled.projects[0].agents.push(antigravity);
+
 const connections = [];
 try {
+  const defaultClient = await connect("codex", "claude");
+  const defaultList = await call(defaultClient, "list_available_agents", {});
+  assert.ok(!defaultList.agents.some((agent) => agent.name === "antigravity"));
+  const defaultTools = (await defaultClient.listTools()).tools;
+  const askSchema = defaultTools.find((tool) => tool.name === "ask_agent").inputSchema;
+  assert.ok(!askSchema.properties.agent.enum?.includes("antigravity"));
+  assert.equal(askSchema.properties.review_context, undefined);
+  writeFileSync(config, JSON.stringify(enabled));
   const claude = await connect("claude", "codex");
   const codex = await connect("codex", "claude");
+  const listing = await call(codex, "list_available_agents", {});
+  assert.ok(listing.agents.some((agent) => agent.name === "antigravity" && agent.available));
+  const request = { agent: "antigravity", task: "Find the regression.", review_context: "synthetic patch" };
+  assert.ok((await codex.callTool({ name: "ask_agent", arguments: { ...request, mode: "edit" } })).isError);
+  assert.ok((await codex.callTool({ name: "ask_agent", arguments: { agent: "antigravity", task: "Review." } })).isError);
+  for (const mismatch of [{ model: "gemini-other" }, { permission_mode: "always-proceed" }, { agent: "other" }, { cwd: project }]) {
+    writeFileSync(config + ".probe", JSON.stringify(mismatch));
+    const probe = await call(codex, "ask_agent", request);
+    const rejected = await result(codex, probe.job_id);
+    assert.match(rejected.error, /did not confirm/);
+    assert.equal(existsSync(config + ".probe.received"), false);
+  }
+  rmSync(config + ".probe");
+  const gemini = await call(codex, "ask_agent", request);
+  const geminiReceipt = await result(codex, gemini.job_id);
+  assert.equal(geminiReceipt.status, "completed", JSON.stringify(geminiReceipt));
+  assert.equal(geminiReceipt.answer, "synthetic review");
+  assert.equal(geminiReceipt.model, "gemini-test");
+  assert.equal(geminiReceipt.session_bound, true);
+  const followup = { agent: "antigravity", task: "Explain.", continue_from: gemini.job_id };
+  assert.equal((await result(codex, (await call(codex, "ask_agent", followup)).job_id)).status, "completed");
+  for (const failure of ["foreign-id", "unexpected-tool", "empty-response", "malformed", "error-status", "missing-result", "exit-error"]) {
+    const bad = await call(codex, "ask_agent", { ...followup, task: failure });
+    assert.equal((await result(codex, bad.job_id)).status, "failed", failure);
+  }
+  const duplicate = await call(codex, "ask_agent", request);
+  assert.equal((await result(codex, duplicate.job_id)).status, "failed", "new review reused a bound conversation");
+  antigravity.can_write = true;
+  writeFileSync(config, JSON.stringify(enabled));
+  assert.ok((await codex.callTool({ name: "ask_agent", arguments: { ...request, mode: "edit" } })).isError);
+  antigravity.can_write = false;
+  writeFileSync(config, JSON.stringify(enabled));
+
   const names = (await claude.listTools()).tools.map(({ name }) => name).sort();
   assert.deepEqual(names, ["ask_agent", "cancel", "get_result", "list_available_agents"]);
   const review = await call(claude, "ask_agent", { agent: "codex", task: "Review this." });
@@ -35,7 +83,9 @@ try {
   const reviewLaunch = capture("codex");
   assert.match(reviewLaunch.prompt, /Review only.*leave project files untouched/);
   assert.ok(reviewLaunch.args.includes("read-only"));
-  assert.equal(reviewLaunch.args.includes("--ignore-user-config"), false);
+  assert.ok(reviewLaunch.args.includes("--ignore-user-config"));
+  assert.ok(reviewLaunch.args.includes("--ignore-rules"));
+  assert.equal(reviewLaunch.args[reviewLaunch.args.indexOf("--model") + 1], "gpt-6.2-astra");
 
   const edit = await call(codex, "ask_agent", { agent: "claude", task: "Implement this.", mode: "edit" });
   const busy = await claude.callTool({ name: "ask_agent", arguments: { agent: "codex", task: "Edit too.", mode: "edit" } });
@@ -68,13 +118,14 @@ try {
 console.log("Agent Relay job, continuation, permission mode and cross-host writer lock checks passed.");
 
 async function connect(host, target) {
+  const worker = fixtureCli(temporary, fake, {
+    agent: target, sessionId: `job-${target}`, capture: join(temporary, `${target}.json`), delay: 400
+  });
   const client = new Client({ name: "relay-job-test", version: "1.0.0" });
   const transport = new StdioClientTransport({
     command: process.execPath, args: [server, "--host", host, "--project", "workspace"],
     env: {
-      ...process.env, AGENT_RELAY_CONFIG: config, CLAUDE_CLI_PATH: fake, CODEX_CLI_PATH: fake,
-      AGENT_RELAY_FAKE_AGENT: target, AGENT_RELAY_FAKE_SESSION_ID: `job-${target}`,
-      AGENT_RELAY_FAKE_CAPTURE: join(temporary, `${target}.json`), AGENT_RELAY_FAKE_DELAY: "400"
+      ...process.env, AGENT_RELAY_CONFIG: config, CLAUDE_CLI_PATH: worker, CODEX_CLI_PATH: worker
     }
   });
   connections.push(transport);

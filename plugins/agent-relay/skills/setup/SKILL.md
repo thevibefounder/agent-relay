@@ -7,10 +7,18 @@ description: Configure Agent Relay after installation by creating project-bound 
 
 Use this onboarding skill when Agent Relay is first installed or when the user asks to change its local authorization.
 
-For a new Claude–Codex connection, follow the repository README's Quick start.
-Configure the authorized folder with `--workspace`, add `--allow-edits` if the
-user requests coding, then register both CLIs with `--project workspace`.
+Start a new project with `node router/dist/relay.mjs init`. Offer the installed workers and ask who coordinates, reviews and receives explicit edit requests. Save the project-specific stdio registration in the chosen host. Existing projects keep their saved roles. The signed-in Claude route checks the first-party account before setup and launch. Keep app grants empty until the user requests a particular project, fact and recipient.
+
+For an explicitly two-way Claude–Codex connection, follow the repository README's two-way setup.
+Configure the authorized folder with `--workspace --claude-login --codex-model GPT-SLUG`, add `--allow-edits` if the
+user requests coding, then register both CLIs with `--project workspace`. Use the approved GPT slug for the signed-in ChatGPT account.
 Use a separate policy file if the user already has a Relay configuration.
+When the user opts into Gemini reviews, run `agy models` after signing in,
+select a listed Gemini slug, and add `--with-antigravity --antigravity-model SLUG`
+to workspace setup. An optional `--antigravity /absolute/path/to/agy` pins the
+executable. For a custom project use a read-only Antigravity identity with the
+same model option. Reconnect the project-bound server to refresh its tools.
+
 The instructions below apply to legacy marketplace registrations.
 
 1. Confirm Node.js 20 or newer is available.
@@ -22,14 +30,14 @@ The instructions below apply to legacy marketplace registrations.
 
    ```bash
    node scripts/configure.mjs \
-     --project worktrace=/absolute/path/to/WorkTrace \
-     --agent worktrace:claude-reviewer:claude:reviewer:read
+     --project sample=/absolute/path/to/project \
+     --agent sample:claude-reviewer:claude:reviewer:read --claude-login
    ```
 
 7. For an existing version 1 policy, explain that migration intentionally resets every identity to read-only, then run `node scripts/configure.mjs --migrate-v1`. Review the generated identities before enabling any writes. The script preserves a mode-600 version 1 backup.
-8. Replacing an existing version 2 policy requires `--force`. Read and preserve the existing projects first, show the complete replacement to the user, and use `--force` only after they approve it.
+8. Existing unbound version 2 identities need the targeted backup and field update in the README before dispatch. Do not use `--force` as an in-place migration: it replaces the entire policy. Preserve unrelated projects, identities, paths and permissions.
 9. Call `list_available_agents`. Confirm the configuration is ready and show every project identity, provider target, role, and write status.
 
 Never put API keys or tokens in the Agent Relay config. Provider CLIs manage their own authentication.
 
-Explain that project roots are working-directory and write boundaries, not a universal read sandbox for every provider CLI. Claude has a Read/Glob/Grep tool allowlist with plan mode, no prompts, strict MCP, safe mode and user-only settings. Do not add --restricted: it breaks authentication on affected installations. User-level read allow rules and additional directories remain in effect. Read-only does not promise confinement of reads to the selected project. Users still should not delegate secrets. Explain that calls are bounded consultations (15–55 seconds), and a returned provider session ID continues a conversation rather than polling a background job.
+Explain that project roots are working-directory and write boundaries, not a universal read sandbox for every provider CLI. First-party Claude review uses the Read/Glob/Grep allowlist, `dontAsk`, strict MCP, safe mode and user-only settings. Do not add `--restricted`: it breaks authentication on affected installations. Read-only does not promise confinement of reads to the selected project. Users still should not delegate secrets. Project-bound jobs return a job ID for `get_result`; legacy calls use their bounded synchronous interface.

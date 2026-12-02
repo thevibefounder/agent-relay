@@ -1,12 +1,11 @@
 #!/usr/bin/env node
 
+import { fixtureSettings } from "./fixture-cli.mjs";
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 
-const nestedServer = process.env.AGENT_RELAY_NESTED_SERVER;
-const fakeCli = process.env.AGENT_RELAY_NESTED_FAKE_CLI;
-const project = process.env.AGENT_RELAY_NESTED_PROJECT;
-const config = process.env.AGENT_RELAY_NESTED_CONFIG;
+const { nestedServer, fakeCli, project, config } = fixtureSettings();
+if (process.argv.slice(2).join(" ") === "login status") { console.log("Logged in using ChatGPT"); process.exit(0); }
 const env = {
   HOME: process.env.HOME,
   LOGNAME: process.env.LOGNAME,
@@ -17,9 +16,7 @@ const env = {
   TMPDIR: process.env.TMPDIR,
   USER: process.env.USER,
   AGENT_RELAY_CONFIG: config,
-  CLAUDE_CLI_PATH: fakeCli,
-  AGENT_RELAY_FAKE_MODE: "echo",
-  AGENT_RELAY_FAKE_AGENT: "claude"
+  CLAUDE_CLI_PATH: fakeCli
 };
 
 const client = new Client({ name: "agent-relay-nested-probe", version: "0.1.0" });
