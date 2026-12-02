@@ -40,3 +40,7 @@
 ## 2026-12-02 — public-engineer — Public fixture privacy
 
 - Replaced the inherited project identifier in the configuration test with a synthetic fixture. Reviewed the current tree for private identifiers, personal paths and emails. The focused configuration and migration test passed.
+
+## 2026-12-02 — public-engineer — v2 session migration
+
+- Clarified when to start a fresh session after checking the original receipt for an older provider-session ID. Retained the guidance against replaying uncertain jobs.
