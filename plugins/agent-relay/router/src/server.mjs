@@ -27,7 +27,7 @@ import { providerEnvironment } from "./provider-env.mjs";
 import { jobStore } from "./job-store.mjs";
 import { createJobs, lockCheckout } from "./jobs.mjs";
 
-const VERSION = "0.4.0";
+const VERSION = "0.4.1";
 const DEFAULT_TIMEOUT_SECONDS = 50;
 const MAX_TIMEOUT_SECONDS = 55;
 const MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
