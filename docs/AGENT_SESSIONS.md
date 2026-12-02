@@ -44,3 +44,7 @@
 ## 2026-12-02 — public-engineer — v2 session migration
 
 - Clarified when to start a fresh session after checking the original receipt for an older provider-session ID. Retained the guidance against replaying uncertain jobs.
+
+## 2026-12-02 — Codex — Public release metadata and notices
+
+- Added the original licenses for dependencies embedded in the bundled server and identified the source candidate as v0.4.0 while preserving the published v0.3.0 installer. The local source and bundled test suites and package validation passed.

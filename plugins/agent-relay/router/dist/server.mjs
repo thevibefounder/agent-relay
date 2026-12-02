@@ -35781,7 +35781,7 @@ function gitSnapshot(root) {
 }
 
 // src/server.mjs
-var VERSION = "0.3.0";
+var VERSION = "0.4.0";
 var DEFAULT_TIMEOUT_SECONDS = 50;
 var MAX_TIMEOUT_SECONDS = 55;
 var MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
