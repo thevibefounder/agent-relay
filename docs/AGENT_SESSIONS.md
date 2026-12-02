@@ -52,3 +52,7 @@
 ## 2026-12-02 — Codex — Provider session binding
 
 - Bound new provider-session records to the configured login route and model, held old unbound records for fresh sessions, and checked compatibility before allocating a continuation.
+
+## 2026-12-02 — Codex — Public compatibility guidance
+
+- Clarified direct-account requirements for older registrations, Claude model limits, and the two bundled distribution files.
