@@ -1,26 +1,38 @@
 import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, parse, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { z } from "zod";
 
 export const AGENT_NAMES = ["claude", "codex", "grok", "muse"];
+export const GEMINI_MODEL_PATTERN = /^gemini-[a-z0-9][a-z0-9.-]{0,99}$/;
+export const CODEX_MODEL_PATTERN = /^gpt-[a-z0-9][a-z0-9.-]{0,99}$/;
 export const ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 export const SESSION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
 
 const agentSchema = z.object({
   id: z.string().regex(ID_PATTERN),
-  target: z.enum(AGENT_NAMES),
+  target: z.enum([...AGENT_NAMES, "antigravity"]),
+  model: z.string().max(104).optional(),
+  auth_method: z.enum(["claude.ai", "chatgpt"]).optional(),
   role: z.string().trim().min(1).max(100).regex(/^[^\u0000-\u001F\u007F]+$/),
   can_write: z.boolean()
-}).strict();
+}).strict().refine((agent) => {
+  if (agent.target === "antigravity") return Boolean(agent.model && GEMINI_MODEL_PATTERN.test(agent.model)) && !agent.can_write && !agent.auth_method;
+  if (agent.target === "codex") return (!agent.model || CODEX_MODEL_PATTERN.test(agent.model)) && (!agent.auth_method || agent.auth_method === "chatgpt");
+  if (agent.target === "claude") return !agent.model && (!agent.auth_method || agent.auth_method === "claude.ai");
+  return !agent.model && !agent.auth_method;
+}, "Codex requires an explicit GPT model and ChatGPT login; Claude requires claude.ai; Antigravity requires a read-only Gemini model");
 
 const projectSchema = z.object({
   id: z.string().regex(ID_PATTERN),
   root: z.string().min(1),
+  coordinator: z.enum(["codex", "claude", "grok", "gemini"]).optional(),
+  stepledger_cli: z.string().min(1).refine(isAbsolute, "StepLedger CLI path must be absolute").optional(),
   agents: z.array(agentSchema).min(1)
 }).strict();
 
 const cliPathsSchema = z.object({
+  antigravity: z.string().optional(),
   claude: z.string().optional(),
   codex: z.string().optional(),
   grok: z.string().optional(),
@@ -75,6 +87,16 @@ export function loadConfig(configPath) {
     project.root = root;
   }
 
+  for (const project of parsed.projects) {
+    if (project.stepledger_cli) {
+      const cli = realpathSync.native(project.stepledger_cli);
+      if (!statSync(cli).isFile() || roots.some(({ root }) => containsPath(root, cli))) {
+        throw new Error("Install StepLedger outside the configured project roots.");
+      }
+      project.stepledger_cli = cli;
+    }
+  }
+
   for (const [agent, path] of Object.entries(parsed.cli_paths)) {
     if (!isAbsolute(path)) throw new Error(`cli_paths.${agent} must be absolute`);
   }
@@ -111,7 +133,11 @@ export function resolveDelegation(loaded, target, input) {
     agentId: agent.id,
     target: agent.target,
     role: agent.role,
+    model: agent.model,
     canWrite: agent.can_write,
+    authMethod: agent.auth_method,
+    stepLedgerCli: project.stepledger_cli,
+    coordinator: project.coordinator,
     root: currentRoot,
     subdir,
     cwd,
@@ -124,13 +150,16 @@ export function describeProjects(loaded, selectedTargets) {
   return loaded.config.projects.map((project) => ({
     id: project.id,
     root: project.root,
+    ...(project.coordinator && { coordinator: project.coordinator }),
     agents: project.agents
       .filter((agent) => selectedTargets.includes(agent.target))
       .map((agent) => ({
         id: agent.id,
         target: agent.target,
         role: agent.role,
-        can_write: agent.can_write
+        can_write: agent.can_write,
+        ...(agent.auth_method && { auth_method: agent.auth_method }),
+        ...(agent.model && { model: agent.model })
       }))
   }));
 }
@@ -145,7 +174,7 @@ export function assertStableWorkingDirectory(identity) {
 
 export function containsPath(root, candidate) {
   const rel = relative(root, candidate);
-  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+  return rel === "" || (rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel));
 }
 
 export function canonicalFuturePath(value) {

@@ -17,36 +17,36 @@ const project = realpathSync.native(projectPath);
 
 const script = fileURLToPath(new URL("../../scripts/configure.mjs", import.meta.url));
 const result = run([
-  "--project", `worktrace=${project}`,
-  "--agent", "worktrace:codex-worktrace:codex:implementer:write",
-  "--agent", "worktrace:claude-worktrace:claude:reviewer:read",
+  "--project", `fixture-project=${project}`,
+  "--agent", "fixture-project:codex-fixture-project:codex:implementer:write",
+  "--agent", "fixture-project:claude-fixture-project:claude:reviewer:read",
   "--config", config
 ]);
 assert.equal(result.status, 0, result.stderr);
 const parsed = JSON.parse(readFileSync(config, "utf8"));
 assert.equal(parsed.version, 2);
 assert.deepEqual(parsed.projects, [{
-  id: "worktrace",
+  id: "fixture-project",
   root: realpathSync.native(project),
   agents: [
-    { id: "codex-worktrace", target: "codex", role: "implementer", can_write: true },
-    { id: "claude-worktrace", target: "claude", role: "reviewer", can_write: false }
+    { id: "codex-fixture-project", target: "codex", role: "implementer", can_write: true },
+    { id: "claude-fixture-project", target: "claude", role: "reviewer", can_write: false }
   ]
 }]);
 if (process.platform !== "win32") assert.equal(statSync(config).mode & 0o777, 0o600);
 
 const overwrite = run([
-  "--project", `worktrace=${project}`,
-  "--agent", "worktrace:codex-worktrace:codex:implementer:read",
+  "--project", `fixture-project=${project}`,
+  "--agent", "fixture-project:codex-fixture-project:codex:implementer:read",
   "--config", config
 ]);
 assert.notEqual(overwrite.status, 0);
 assert.match(overwrite.stderr, /already exists/i);
 const forced = run([
   "--force",
-  "--project", `worktrace=${project}`,
-  "--agent", "worktrace:codex-worktrace:codex:implementer:write",
-  "--agent", "worktrace:claude-worktrace:claude:reviewer:read",
+  "--project", `fixture-project=${project}`,
+  "--agent", "fixture-project:codex-fixture-project:codex:implementer:write",
+  "--agent", "fixture-project:claude-fixture-project:claude:reviewer:read",
   "--config", config
 ]);
 assert.equal(forced.status, 0, forced.stderr);
@@ -59,6 +59,20 @@ assert.equal(workspace.status, 0, workspace.stderr);
 assert.deepEqual(JSON.parse(readFileSync(workspaceConfig, "utf8")).projects[0].agents.map(
   ({ target, can_write }) => [target, can_write]
 ), [["claude", true], ["codex", true]]);
+const bound = run(["--workspace", project, "--allow-edits", "--force", "--config", workspaceConfig, "--claude-login", "--codex-model", "gpt-6.2-astra"]);
+assert.equal(bound.status, 0, bound.stderr);
+const identities = JSON.parse(readFileSync(workspaceConfig, "utf8")).projects[0].agents;
+assert.equal(identities.find(a => a.target === "claude").auth_method, "claude.ai");
+assert.equal(identities.find(a => a.target === "codex").auth_method, "chatgpt");
+assert.equal(identities.find(a => a.target === "codex").model, "gpt-6.2-astra");
+assert.notEqual(run(["--workspace", project, "--force", "--config", workspaceConfig, "--codex-model", "unapproved"] ).status, 0);
+
+const antigravityArgs = ["--workspace", project, "--allow-edits", "--with-antigravity", "--force", "--config", workspaceConfig];
+assert.notEqual(run(antigravityArgs).status, 0);
+assert.equal(run([...antigravityArgs, "--antigravity-model", "gemini-test"]).status, 0);
+assert.deepEqual(JSON.parse(readFileSync(workspaceConfig)).projects[0].agents.at(-1), {
+  id: "antigravity", target: "antigravity", role: "reviewer", can_write: false, model: "gemini-test"
+});
 
 for (const unsafeRoot of [parsePath(realpathSync(fakeHome)).root, realpathSync(fakeHome)]) {
   const unsafe = run([
@@ -103,6 +117,7 @@ const migration = run(["--migrate-v1", "--config", migrationConfig]);
 assert.equal(migration.status, 0, migration.stderr);
 const migrated = JSON.parse(readFileSync(migrationConfig, "utf8"));
 assert.equal(migrated.version, 2);
+assert.ok(migrated.projects[0].agents.every((agent) => agent.target !== "antigravity"));
 assert.ok(migrated.projects[0].agents.every((agent) => agent.can_write === false));
 assert.equal(migrated.cli_paths.codex, realpathSync.native(process.execPath));
 assert.equal(JSON.parse(readFileSync(`${migrationConfig}.v1.backup`, "utf8")).version, 1);

@@ -4,7 +4,7 @@ Ask another coding agent for help without leaving your current one. Agent Relay 
 
 Claude and Codex can ask each other to review or edit one connected project. The agent you started with owns the task and receives the result.
 
-## Quick start
+## Quick start for the published v0.3.0 workshop
 
 On a Mac, open Terminal and paste this **one command**:
 
@@ -41,21 +41,117 @@ or read [setup details](docs/WORKSHOP.md). The one-command installer handles bot
 registrations, including the Claude command correction; no separate corrected
 guide is needed.
 
+## Install from this checkout
+
+The installer above downloads the pinned workshop release. Use the bundled commands below for the features in this checkout. Keep the checkout at a stable path and use a distinct registration name and policy when testing alongside the workshop.
+
+From this checkout, run the project setup wizard with Node.js 20 or newer.
+
+```sh
+node plugins/agent-relay/router/dist/relay.mjs init
+```
+
+Choose an exact project folder, its coordinator, a reviewer and an optional delegated writer. The wizard lists installed worker CLIs. For a Codex chat that owns the code and sends reviews to your signed-in Claude account, the noninteractive equivalent is
+
+```sh
+node plugins/agent-relay/router/dist/relay.mjs init --project sample \
+  --root /absolute/path/to/project --coordinator codex --reviewer claude --writer none
+```
+
+Setup saves a private per-project policy and prints the stdio registration for the chosen host. Use its command, arguments and environment together. For example, from this checkout, a Codex registration for the command above is
+
+```sh
+codex mcp add agent-relay-sample --env "AGENT_RELAY_CONFIG=$HOME/.agent-relay/projects/sample/config.json" \
+  -- node "$PWD/plugins/agent-relay/router/dist/server.mjs" --host codex --project sample
+```
+
+Open a new host session after registration. Each job submitted to a wizard project includes the caller’s canonical checkout path in `expected_project_root`. Relay verifies it against the saved project before launching a worker. Re-running setup displays the saved policy. Claude uses its first-party login, checked at setup and again before each launch. Codex requires a signed-in ChatGPT account and an explicitly selected GPT model via `--codex-model`. Other provider routes need separate qualification. A Gemini MCP host can also serve as coordinator using the emitted stdio registration.
+
+An existing `AGENT_RELAY_PROJECT` or `--project=ID` registration remains project-pinned. With a host registration it exposes the project-bound job tools, not the older `delegate_to_*` tools; reconnect and update callers to `ask_agent` and `get_result`. Conflicting, malformed or duplicate pins fail closed. A target-style registration with a project pin is rejected; migrate it to `--host HOST --project ID` rather than dropping the pin.
+
+## Local app permissions
+
+A connection grants one project access to one named field in a **local JSON export**. For example, an app might export `{"export-format":"csv"}` to a private file outside the checkout and policy directory. The operator names the allowed values and separately authorizes any worker that may receive one. A fresh project starts with zero connections.
+
+```sh
+relay() { node /absolute/path/to/plugins/agent-relay/router/dist/relay.mjs "$@"; }
+relay connections connect decisions --project sample --file /private/path/decisions.json --fact export-format --values csv,json
+relay connections check decisions --project sample
+relay connections share decisions --project sample --to claude
+relay connections list --project sample
+relay connections unshare decisions --project sample --to claude
+relay connections revoke decisions --project sample
+relay connections history --all
+```
+
+Use `list --all` or `history --all` to inspect standard per-project policies. Select a custom policy using `--project ID --config PATH`. A successful `check` records the time the local export was verified. A grant or verification is separate from the app’s own login. The operator can inspect a value locally with `read APP --project ID`.
+
+The coordinator can attach `"app_fact":{"app":"decisions","fact":"export-format"}` to a new review. Relay checks the project, worker and current grant before composing the prompt. Only the approved value and its labels are attached. Fact-bearing jobs require fresh conversations. Revocation blocks new handoffs. Previously delivered information remains subject to the provider’s retention policy. Audit history records permission changes and authorized accesses without copying the returned value or file contents. An authorized handoff records that Relay released a value for dispatch, even if the provider subsequently fails.
+
+Local stdio, permission checks, setup, status polling and audit storage use zero model tokens. A remote worker uses its own provider account for its prompts, any files its tools read, and responses. A host model can also spend tokens deciding which tool to call. The registry governs Relay’s explicit handoffs. Other apps and local processes run under their own OS and CLI permissions. Keep private source documents outside folders readable by a worker when local-only handling is required.
+
+## Two-way Claude and Codex setup
+
+Install Node.js 20+ and sign in to the Claude Code and Codex CLIs. Connect one
+repository with the setup script from this checkout. Use a fresh local policy
+file if you already have an Agent Relay setup.
+
+```sh
+node plugins/agent-relay/scripts/configure.mjs \
+  --workspace /absolute/path/to/project --allow-edits \
+  --claude-login --codex-model gpt-6.2-astra
+```
+
+Choose the approved GPT slug for the signed-in ChatGPT account. Existing v2 policies remain readable but Claude and Codex dispatch fails closed until their identities explicitly bind `claude.ai` or `chatgpt` plus the Codex model. Child providers receive a limited platform and locale environment, not arbitrary inherited variables. This does not prove a provider cannot read credentials available through its operating-system permissions.
+
+### Update an existing v2 policy
+
+Pause that policy's Relay hosts and workers first. Set the actual policy path locally and make a private, non-overwriting backup:
+
+```sh
+relay_policy=/absolute/path/to/config.json
+relay_backup_dir=$(mktemp -d "${TMPDIR:-/tmp}/relay-policy-backup.XXXXXXXX")
+chmod 700 "$relay_backup_dir"
+cp -p "$relay_policy" "$relay_backup_dir/config.json"
+test -r "$relay_backup_dir/config.json"
+```
+
+Keep that backup in private persistent storage before relying on it beyond the current session; temporary directories may be cleared. In a local editor, locate the exact project ID and agent ID. For a Claude identity, add `"auth_method": "claude.ai"`. For a Codex identity, add `"auth_method": "chatgpt"` and its approved GPT model, for example `"model": "gpt-6.2-astra"`. When updating one identity, preserve every other policy setting and identity, including other agents in the same project and identically named agents in other projects. Do not use `--force` as an in-place migration: it replaces the supplied policy.
+
+Run `diff -u "$relay_backup_dir/config.json" "$relay_policy"` locally and verify the only changes are those fields on the intended identities. Check the selected CLIs' login status locally without sharing credentials, then reconnect the project registration and check the project, identity and model in `list_available_agents`. Run a bounded read-only check with the intended provider and verify the resulting account and model before enabling edits. If validation or the check fails, keep the hosts paused and restore with `cp -p "$relay_backup_dir/config.json" "$relay_policy"`. Existing sessions and jobs retain their original identity; do not replay an uncertain job as part of migration.
+
+Omit `--allow-edits` for a review-only project. Add the bundled server to each
+CLI using its absolute path. The last argument selects the configured project.
+
+```sh
+claude mcp add --scope local agent-relay -- node /absolute/path/to/server.mjs --host claude --project workspace
+codex mcp add agent-relay -- node /absolute/path/to/server.mjs --host codex --project workspace
+```
+
+Run the Claude registration from the connected project. If using a separate
+policy, pass `AGENT_RELAY_CONFIG=/absolute/path/to/policy.json` as an MCP server
+environment variable. Restart the CLI after registration. Then ask either
+agent: **“Ask the other agent to review this diff”** or **“Ask the other agent
+to fix this test and report what changed.”**
+
+Relay checks the direct account route before starting Claude or Codex. The
+policy records the Codex model explicitly; the Codex worker ignores user config
+and rules. Use `--codex /absolute/path/to/codex` only to select the intended CLI.
+Relay policy contains paths, permissions and the selected model, not credentials.
+
 ## How a handoff works
 
 - `ask_agent` takes an agent, a task and `review` or `edit` mode. Relay supplies
   the configured project folder and the same short scope instruction each time.
 - The call returns a job ID immediately. `get_result` can wait up to 30 seconds
-  per call, while the job can run for up to 30 minutes. Keep the initiating CLI
-  connected until the job finishes. Jobs and receipts live in that connection.
+  per call, while the job can run for up to 30 minutes. Receipts include elapsed time and the last observed worker activity. A quiet CLI can still be working. Keep the initiating CLI
+  connected until the job finishes. By default, receipts live in that connection. Projects with StepLedger enabled also save receipts locally.
 - Use `continue_from` with a completed job ID to resume the same agent in the
   same mode. The initiating agent reads results and decides who goes next.
 - Relay permits one delegated writer per checkout. Edit results include Git
   status and diff stats before and after the job, plus the agent's answer.
   Cancellation and failure can leave edits in place. Inspect the checkout
-  before starting another job. If Relay is killed abruptly, a writer lock may
-  remain in the temp directory. Verify the job and its child processes have
-  stopped before removing the lock path shown in the error.
+  before starting another job. For interrupted writers, follow the recovery procedure below before releasing a claim.
 
 Review mode uses each CLI's read-only tools. Edit mode uses Codex workspace
 write or Claude's accept-edits mode with its sandbox. Shell commands that
@@ -67,6 +163,62 @@ model requests and billing.
 Existing registrations without `--project` still expose the legacy
 `delegate_to_*` tools with their original time limits and policy checks.
 Version 1 policies still require `--migrate-v1`.
+
+## Local StepLedger checkpoints
+
+To opt in, initialize StepLedger for the exact project with `stepledger --project /absolute/project --json init`. Add `"stepledger_cli": "/absolute/trusted/install/bin/stepledger"` to that project in the private v2 Relay policy. Use an installation outside every connected checkout. An existing database from StepLedger schema v1 requires the operator to run its explicit migration before enabling the hook. Configure the same absolute `STEPLEDGER_HOME` for both processes if using a custom store.
+
+Project-bound `ask_agent` jobs use the Relay job ID as the ledger run ID. Relay confirms the run and its started event before launching the worker. It records one terminal event when the worker returns, using the worker, mode and status. Task text, app facts, model replies, stderr and credentials are excluded. Use `stepledger --project /absolute/project --json resume --run JOB_ID` after reopening a project. A started event alone leaves the worker outcome unknown. If the CLI saves that event but Relay cannot confirm its reply after retrying, Relay leaves the run open and stops before dispatch.
+
+The receipt's `checkpoint` field reports whether the write was confirmed. Relay makes one same-ID retry on exit 75 or a lost or malformed success response. Other nonzero exits surface immediately. If a terminal write remains unconfirmed, Relay reports the job as `unknown` and does not permit continuation. The receipt may contain the worker's bounded output and the ledger command and identical JSON input; an unexpected checkpoint exception can leave those recovery details unavailable. Inspect the original worker and ledger before reconciling any effects, and only replay the same write when its exact input and safety are established. Starting a new Relay job would dispatch work again.
+
+For jobs started with recovery enabled, a new client on the same host role and project registration can call `get_result` with the original `job_id` and exact `expected_project_root`. Any number of clients can read that receipt. Relay stores the bounded worker reply, diagnostics and session ID in operator-private files beside the policy under `jobs-<scope hash>/`. The StepLedger database contains only lifecycle metadata. A worker may quote task text in its reply.
+
+For an edit job, Relay persists its terminal receipt before releasing the checkout claim and records the release separately. An unconfirmed receipt save leaves the claim held; a recovered edit result is reported as unknown until its release record is confirmed. An interrupted host can leave a claim behind. Reconcile the original job and worker under a verified maintenance freeze before an operator removes an abandoned claim; do not infer safety from a PID alone.
+
+If Relay has a start record and cannot confirm the outcome, the new client sees `unknown`. The original worker might still be running. Check its records before taking further action. Reading a receipt never restarts work. After a completed, session-bound job, one explicit `continue_from` request may claim the next turn. Competing clients can inspect the winning job by its ID. Claims survive restarts and have no automatic expiry. Each later follow-up uses the most recent completed job ID. Starting without `continue_from` creates a separate job. Receipts from before recovery was enabled are available only through their original connection.
+
+### Recover an occupied continuation claim
+
+1. Save the winning child job ID from the “Continuation already claimed” message. In a fresh client on the same Relay registration, call `get_result` with that ID and the exact project root. Use `stepledger --project /absolute/project --json history --run CHILD_ID` to inspect the checkpoint history. Both reads are safe to repeat.
+2. If the child completed and its receipt has `can_continue: true`, use **the child’s ID** for the next authorized turn. If the original client is still connected, it can also report live progress.
+3. If the outcome is unknown, inspect the original worker’s session and any project changes or other effects. A missing process or a lone started checkpoint leaves the outcome uncertain. Keep the claim and writer lock intact while the worker or its effects are unaccounted for. A failed or cancelled worker may also have made changes.
+4. If evidence establishes that dispatch never began, or the operator has reconciled the earlier work and identified a safe remaining task, issue that task as a new job with a fresh ID. Record the previous child ID and the evidence in the local handoff. While uncertainty remains, leave the step open and continue independent work. Relay has no automatic claim release or replay.
+
+## Gemini reviews with Antigravity
+
+Install Google's Antigravity CLI (`agy`), sign in, and run `agy models` to see
+the models available to your account. Choose a `gemini-...` slug from that
+output. See Google's [installation guide](https://antigravity.google/docs/cli/install/)
+and [headless CLI reference](https://antigravity.google/docs/cli/headless/).
+
+For a new project policy, add these options to the workspace setup command.
+Use `--antigravity /absolute/path/to/agy` if the executable is outside
+`PATH` and the standard per-user installation directory.
+
+```sh
+node plugins/agent-relay/scripts/configure.mjs --workspace /absolute/path/to/project \
+  --claude-login --codex-model gpt-6.2-astra \
+  --with-antigravity --antigravity-model "$GEMINI_MODEL_SLUG"
+```
+
+For an existing v2 policy, preserve its projects, CLI paths and permissions.
+Add the following identity only to the project's `agents` array, replacing
+the example model with a slug from your account. Reconnect the project-bound
+server and check the model and write permission under `list_available_agents`.
+
+```json
+{"id":"antigravity","target":"antigravity","role":"reviewer","can_write":false,"model":"gemini-3.1-pro-high"}
+```
+
+Ask the initiating agent to **have Gemini review this diff**. It calls
+`ask_agent` with `agent: "antigravity"`, a review question in `task`, and the
+selected patch or excerpts in `review_context` (up to 100,000 characters).
+Relay sends that material to your Google provider through local stdio. It starts
+the CLI in a private temporary workspace with a dedicated reviewer and strict
+tool permissions. Relay supplies the submitted text without attaching the checkout. Antigravity
+handles account authentication and conversation storage. Use `get_result` for the response and `continue_from`
+for follow-up questions. Antigravity supports review mode only.
 
 ## Optional workflows
 
@@ -97,8 +249,4 @@ It uses a disposable Git project and temporary policy to verify a real read, ses
 
 ## License
 
-You may download, install, run and locally adapt this release for your own
-projects under the [distribution and use notice](LICENSE). A broader open-source
-license has not been selected. Bundled dependencies retain their own licenses;
-see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). This public release is a
-clean source snapshot of v0.3.0, with no private repository history or local settings.
+Agent Relay is licensed under the [MIT License](LICENSE). Bundled dependencies retain the licenses listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

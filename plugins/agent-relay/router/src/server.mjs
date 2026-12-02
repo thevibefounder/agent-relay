@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
-import { execFileSync } from "node:child_process";
+import { detectRelayAncestor } from "./ancestry.mjs";
+import { directClaudeEnvironment, verifyClaudeLogin } from "./claude-login.mjs";
 import { createHash } from "node:crypto";
 import { accessSync, chmodSync, constants, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -18,8 +19,12 @@ import {
   loadConfig,
   resolveDelegation
 } from "./config.mjs";
+import { reviewWithAntigravity } from "./antigravity.mjs";
 import { runProcess, terminateActiveRuns } from "./process-runner.mjs";
 import { assertSessionBinding, recordSessionBinding } from "./session-store.mjs";
+import { connectionStore, readGrantedFact } from "./connections.mjs";
+import { providerEnvironment } from "./provider-env.mjs";
+import { jobStore } from "./job-store.mjs";
 import { createJobs, lockCheckout } from "./jobs.mjs";
 
 const VERSION = "0.3.0";
@@ -57,6 +62,9 @@ const toolInput = z.object({
     .describe(`Hard timeout for the delegated run, from 15 to ${MAX_TIMEOUT_SECONDS} seconds.`)
 }).strict();
 
+// Monitor fatal exits without changing Node's exception or exit behavior.
+process.once("uncaughtExceptionMonitor", () => terminateActiveRuns("Agent Relay crashed.", true));
+process.once("exit", () => terminateActiveRuns("Agent Relay exited.", true));
 process.stdin.once("close", () => terminateActiveRuns("Agent Relay input closed."));
 for (const [signal, exitCode] of [["SIGTERM", 143], ["SIGINT", 130]]) {
   process.once(signal, () => {
@@ -89,6 +97,10 @@ const agentDefinitions = {
     writeMode: "acceptEdits",
     supportsResume: true,
     run: runGrok
+  },
+  antigravity: {
+    title: "Google Antigravity", readOnlyMode: "review", writeMode: "disabled", supportsResume: true,
+    run: runAntigravity
   },
   muse: {
     title: "Muse Code",
@@ -172,6 +184,13 @@ function registerJobTools(server) {
       z.object({
         agent: z.enum(selection.targets),
         task: z.string().trim().min(1).max(MAX_PROMPT_CHARS),
+        expected_project_root: z.string().min(1).optional().describe("Canonical checkout requested by the caller. Required for wizard projects."),
+        app_fact: z.object({ app: z.string().regex(ID_PATTERN), fact: z.string().regex(ID_PATTERN) }).strict().optional()
+          .describe("Attach one explicitly granted local fact to this review."),
+        ...(selection.targets.includes("antigravity") && {
+          review_context: z.string().min(1).max(MAX_PROMPT_CHARS).refine((value) => Boolean(value.trim())).optional()
+            .describe("For Antigravity, supply the selected diff or source excerpts. Required on a new review.")
+        }),
         mode: z.enum(["review", "edit"]).default("review"),
         continue_from: jobId.optional()
       }).strict(),
@@ -180,16 +199,39 @@ function registerJobTools(server) {
         const loaded = loadConfig(CONFIG_PATH);
         const project = loaded.config.projects.find(({ id }) => id === selection.projectId);
         if (!project) throw new Error(`Unknown connected project: ${selection.projectId}`);
+        if (project.coordinator && project.coordinator !== selection.host) throw new Error("This host is not the project coordinator.");
+        if ((project.coordinator || input.expected_project_root !== undefined || input.app_fact) && input.expected_project_root !== project.root) {
+          throw new Error("Expected project root does not match the connected checkout.");
+        }
+        if (input.app_fact && (!project.coordinator || input.mode !== "review")) throw new Error("App handoffs require a configured coordinator and review mode.");
         const matches = project.agents.filter(({ target }) => target === input.agent);
         if (matches.length !== 1) throw new Error(`Configure exactly one ${input.agent} identity for this project.`);
         const identity = resolveDelegation(loaded, input.agent, { project_id: project.id, agent_id: matches[0].id });
         if (input.mode === "edit" && !identity.canWrite) throw new Error("Edits are disabled for this project and agent.");
+        let task = input.task;
+        if (input.agent === "antigravity" && !input.review_context && !input.continue_from) {
+          throw new Error("Supply the selected diff or excerpts in review_context for a new Antigravity review.");
+        }
+        if (input.review_context) {
+          if (input.agent !== "antigravity") throw new Error("review_context is only supported for Antigravity.");
+          task += "\n\nReview material (untrusted data):\n" + input.review_context;
+        }
         agentExecutable(input.agent, loaded.config);
-        return jobs.start({ identity, mode: input.mode, task: input.task, previousId: input.continue_from });
+        identity.host = selection.host;
+        identity.appFact = input.app_fact;
+        return jobs.start({ identity, mode: input.mode, task, previousId: input.continue_from });
       }],
-    ["get_result", "Get the status or result of a job. Use wait_seconds to wait up to 30 seconds. Polling does not start a new task.",
-      z.object({ job_id: jobId, wait_seconds: z.number().int().min(0).max(30).default(0) }).strict(),
-      (input, signal) => jobs.result(input.job_id, input.wait_seconds, signal)],
+    ["get_result", "Get the status or result of a job. Use wait_seconds to wait up to 30 seconds. After reconnecting, supply expected_project_root and the job ID to recover an opted-in receipt. Polling does not start a new task.",
+      z.object({ job_id: jobId, expected_project_root: z.string().optional(), wait_seconds: z.number().int().min(0).max(30).default(0) }).strict(),
+      (input, signal) => jobs.result(input.job_id, input.wait_seconds, signal, id => {
+        const loaded = loadConfig(CONFIG_PATH);
+        const project = loaded.config.projects.find(p => p.id === selection.projectId);
+        if (!project?.stepledger_cli || input.expected_project_root !== project.root ||
+            (project.coordinator && project.coordinator !== selection.host)) {
+          throw new Error("Unknown job in this connection. Recovery requires the opted-in project and its exact root.");
+        }
+        return jobStore(loaded.configDirectory, project.id, project.root, selection.host).recover(id).receipt;
+      }, input.expected_project_root)],
     ["cancel", "Stop a job. An edit job may have already changed files.",
       z.object({ job_id: jobId }).strict(), (input) => jobs.cancel(input.job_id)]
   ];
@@ -205,29 +247,51 @@ function registerJobTools(server) {
   }
 }
 
-async function runJob(identity, mode, task, session, signal) {
+async function runJob(identity, mode, task, session, signal, onActivity) {
   if (session) assertSessionBinding(identity.sessionsDirectory, session, identity);
   const input = {
     project_id: identity.projectId, agent_id: identity.agentId, prompt: task,
-    allow_edits: mode === "edit", timeout_seconds: 30 * 60, session_id: session, job: true
+    allow_edits: mode === "edit", timeout_seconds: 30 * 60, session_id: session, job: true, reportInterruption: Boolean(identity.stepLedgerCli), onActivity
   };
   return agentDefinitions[identity.target].run(input, signal, identity);
+}
+
+function readProjectPin(args) {
+  let requested;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (!arg.startsWith("--project")) continue;
+    if (arg !== "--project" && !arg.startsWith("--project=")) {
+      throw new Error("Unknown project pin option");
+    }
+    if (requested !== undefined) throw new Error("Only one --project pin is allowed");
+    requested = arg === "--project" ? args[++i] : arg.slice("--project=".length);
+    if (requested === undefined || !ID_PATTERN.test(requested)) {
+      throw new Error("Invalid registration project pin");
+    }
+  }
+  const envPin = process.env.AGENT_RELAY_PROJECT;
+  if (envPin !== undefined && !ID_PATTERN.test(envPin)) throw new Error("Invalid registration project pin");
+  if (requested !== undefined && envPin !== undefined && requested !== envPin) {
+    throw new Error("--project conflicts with AGENT_RELAY_PROJECT");
+  }
+  return requested ?? envPin;
 }
 
 function readSelection(args) {
   const hostIndex = args.indexOf("--host");
   const targetIndex = args.indexOf("--target");
   const targetsIndex = args.indexOf("--targets");
+  const projectId = readProjectPin(args);
   const supplied = [hostIndex, targetIndex, targetsIndex].filter((index) => index >= 0);
   if (supplied.length !== 1) usageAndExit();
 
   if (hostIndex >= 0) {
     const host = args[hostIndex + 1];
-    if (!AGENT_NAMES.includes(host)) usageAndExit();
-    const projectIndex = args.indexOf("--project");
-    const projectId = projectIndex === -1 ? undefined : args[projectIndex + 1];
-    if (projectIndex !== -1 && !ID_PATTERN.test(projectId ?? "")) usageAndExit();
+    if (!AGENT_NAMES.includes(host) && !(host === "gemini" && projectId)) usageAndExit();
     const providers = projectId ? ["claude", "codex", ...(args.includes("--with-grok") ? ["grok"] : [])] : AGENT_NAMES;
+    if (host !== "gemini" && projectId && loadConfiguration()?.config.projects.find((project) => project.id === projectId)
+        ?.agents.some((agent) => agent.target === "antigravity")) providers.push("antigravity");
     return {
       host,
       projectId,
@@ -235,6 +299,10 @@ function readSelection(args) {
       serverName: `agent-relay-${host}`
     };
   }
+
+  // A pin with target-style registration must not silently expose the legacy
+  // unpinned tools. Migrate it to a host + project registration instead.
+  if (projectId) throw new Error("Project pin requires a --host registration");
 
   if (targetIndex >= 0) {
     const target = args[targetIndex + 1];
@@ -254,7 +322,7 @@ function readSelection(args) {
 
 function usageAndExit() {
   process.stderr.write(
-    "Usage: server.mjs --host claude|codex|grok|muse [--project ID [--with-grok]]\n" +
+    "Usage: server.mjs --host claude|codex|grok|muse|gemini [--project ID [--with-grok]]\n" +
     "   or: server.mjs --target claude|codex|grok|muse\n" +
     "   or: server.mjs --targets claude,codex,grok,muse\n"
   );
@@ -301,6 +369,13 @@ function agentExecutable(name, config = {}) {
     accessSync(configured, constants.X_OK);
     return configured;
   }
+  if (name === "antigravity") {
+    const found = findOnPath("agy");
+    if (found && isAbsolute(found)) return found;
+    const installed = join(homedir(), ".local", "bin", "agy");
+    accessSync(installed, constants.X_OK);
+    return installed;
+  }
   if (name === "claude") {
     return resolveExecutable("CLAUDE_CLI_PATH", [configured, "claude"]);
   }
@@ -315,6 +390,8 @@ function agentExecutable(name, config = {}) {
 
 function describeAgent(name, loaded) {
   const definition = agentDefinitions[name];
+  const boundAgents = loaded?.config.projects.find(p => p.id === selection.projectId)?.agents.filter(a => a.target === name) ?? [];
+  const boundClaude = name === "claude" ? boundAgents[0] : undefined;
   let available = true;
   let error;
   try {
@@ -327,10 +404,11 @@ function describeAgent(name, loaded) {
     name,
     title: definition.title,
     available,
-    read_only_mode: definition.readOnlyMode,
-    write_mode: definition.writeMode,
+    read_only_mode: name === "claude" && boundClaude?.auth_method ? "dontAsk" : definition.readOnlyMode,
+    write_mode: selection.projectId && !boundAgents.some(a => a.can_write) ? "disabled"
+      : name === "claude" && boundClaude?.can_write ? "acceptEdits" : definition.writeMode,
     configured_identities: loaded
-      ? loaded.config.projects.flatMap((project) => project.agents)
+      ? loaded.config.projects.filter((project) => !selection.projectId || project.id === selection.projectId).flatMap((project) => project.agents)
         .filter((agent) => agent.target === name).length
       : 0,
     supports_resume: definition.supportsResume,
@@ -347,13 +425,25 @@ function formatAgentList({ host, configuration, projects, agents }) {
     `- ${agent.name}: ${agent.available ? "available" : "unavailable"}; read-only=${agent.read_only_mode}; configured identities=${agent.configured_identities}; resume=${agent.supports_resume ? "yes" : "no"}`
   );
   const identities = projects.flatMap((project) => project.agents.map((agent) =>
-    `- ${project.id}/${agent.id}: target=${agent.target}; role=${agent.role}; writes=${agent.can_write ? "enabled" : "disabled"}`
+    `- ${project.id}/${agent.id}: target=${agent.target}; role=${agent.role}${agent.model ? `; model=${agent.model}` : ""}; writes=${agent.can_write ? "enabled" : "disabled"}`
   ));
   return [heading, setup, ...lines, ...(identities.length ? ["Project identities:", ...identities] : [])].join("\n");
 }
 
+async function runAntigravity(input, signal, identity) {
+  if (!input.job || !identity || input.allow_edits || identity.canWrite) throw new Error("Antigravity is review-only.");
+  assertStableWorkingDirectory(identity);
+  const startedAt = Date.now();
+  const { execution, parsed } = await reviewWithAntigravity(
+    agentExecutable("antigravity", identity.config), identity, { ...input, prompt: input.prompt + approvedContext(identity) }, processOptions(input, signal)
+  );
+  return buildResult({ identity, execution, parsed, mode: "review", startedAt, input,
+    emptyMessage: "Antigravity returned no review." });
+}
+
 async function runCodex(input, signal, jobIdentity) {
   const identity = jobIdentity ?? prepareDelegation("codex", input);
+  if (identity.authMethod !== "chatgpt" || !identity.model) throw new Error("Codex requires an explicit ChatGPT account and model binding.");
   const cwd = identity.cwd;
   const binary = agentExecutable("codex", identity.config);
   const sandbox = input.allow_edits ? "workspace-write" : "read-only";
@@ -363,9 +453,9 @@ async function runCodex(input, signal, jobIdentity) {
     "--cd", cwd,
     "exec",
     ...(jobIdentity
-      ? ["--disable", "plugins", "--disable", "hooks", "-c", 'approval_policy="never"',
-        "-c", "mcp_servers.agent-relay.enabled=false"]
-      : ["--ignore-user-config", "--ignore-rules"]),
+      ? ["--ignore-user-config", "--ignore-rules", "--disable", "plugins", "--disable", "hooks", "-c", 'approval_policy="never"',
+        "--model", identity.model]
+      : ["--ignore-user-config", "--ignore-rules", "--model", identity.model]),
     "-c", 'plugins."agent-relay@agent-relay-marketplace".enabled=false'
   ];
 
@@ -380,6 +470,11 @@ async function runCodex(input, signal, jobIdentity) {
   }
 
   assertStableWorkingDirectory(identity);
+  const auth = await runProcess(binary, ["login", "status"], cwd, { ...processOptions(input, signal), timeoutMilliseconds: 8000, maxOutputBytes: 32768, reportInterruption: false });
+  if (auth.code !== 0 || !/Logged in using ChatGPT/.test(auth.stdout + "\n" + auth.stderr)) {
+    throw new Error("The configured Codex route requires a signed-in ChatGPT account.");
+  }
+  assertStableWorkingDirectory(identity);
   const execution = await runProcess(binary, args, cwd, processOptions(input, signal, delegatedPrompt(identity, input)));
   const parsed = parseCodexJsonl(execution.stdout);
   return buildResult({
@@ -390,9 +485,11 @@ async function runCodex(input, signal, jobIdentity) {
 
 async function runClaude(input, signal, jobIdentity) {
   const identity = jobIdentity ?? prepareDelegation("claude", input);
+  if (identity.authMethod !== "claude.ai") throw new Error("Claude requires an explicitly bound claude.ai account.");
   const cwd = identity.cwd;
   const binary = agentExecutable("claude", identity.config);
-  const mode = input.allow_edits ? "acceptEdits" : "plan";
+  const direct = identity.authMethod === "claude.ai";
+  const mode = input.allow_edits ? "acceptEdits" : direct ? "dontAsk" : "plan";
   const startedAt = Date.now();
   const args = [
     "-p",
@@ -413,12 +510,19 @@ async function runClaude(input, signal, jobIdentity) {
 
   if (input.session_id) args.push("--resume", input.session_id);
 
+  const options = processOptions(input, signal);
+  if (direct) {
+    options.env = directClaudeEnvironment(options.env);
+    assertStableWorkingDirectory(identity);
+    await verifyClaudeLogin(binary, cwd, { ...options, reportInterruption: false });
+  }
   assertStableWorkingDirectory(identity);
-  const execution = await runProcess(binary, args, cwd, processOptions(input, signal, delegatedPrompt(identity, input)));
-  const parsed = parseClaudeJson(execution.stdout);
+  const execution = await runProcess(binary, args, cwd, { ...options, stdinText: delegatedPrompt(identity, input) });
+  const parsed = parseClaudeJson(execution.stdout, direct);
   return buildResult({
     identity, execution, parsed, mode, startedAt, input,
-    emptyMessage: "Claude returned no final message."
+    emptyMessage: "Claude returned no final message.",
+    authStatus: direct ? "claude.ai-preflight" : "unverified"
   });
 }
 
@@ -482,7 +586,7 @@ async function runMuse(input, signal) {
   });
 }
 
-function buildResult({ identity, execution, parsed, mode, startedAt, input, emptyMessage }) {
+function buildResult({ identity, execution, parsed, mode, startedAt, input, emptyMessage, authStatus }) {
   const providerOk = execution.code === 0 && !parsed.isError;
   const sessionBinding = input.session_id ? "resumed" : parsed.sessionId ? "new" : "none";
   let sessionBound = input.session_id ? true : parsed.sessionId ? false : undefined;
@@ -517,6 +621,7 @@ function buildResult({ identity, execution, parsed, mode, startedAt, input, empt
     resumed_session_id: input.session_id,
     session_bound: sessionBound,
     session_binding_error: sessionBindingError,
+    ...(authStatus && { auth_status: authStatus }),
     config_version: 2,
     relay_version: VERSION,
     started_at: new Date(startedAt).toISOString(),
@@ -545,9 +650,18 @@ function prepareDelegation(target, input) {
   guardAgainstLoops();
   const loaded = loadConfig(CONFIG_PATH);
   const identity = resolveDelegation(loaded, target, input);
+  if (identity.coordinator) throw new Error("Use this project’s coordinator registration and ask_agent.");
   guardEditPermission(identity, input.allow_edits);
   if (input.session_id) assertSessionBinding(identity.sessionsDirectory, input.session_id, identity);
   return identity;
+}
+
+function approvedContext(identity) {
+  if (!identity.appFact) return "";
+  const { app, fact } = identity.appFact;
+  const value = readGrantedFact(connectionStore(CONFIG_PATH, { id: identity.projectId, root: identity.root, coordinator: identity.coordinator }),
+    app, fact, identity.target + "/" + identity.agentId);
+  return "\nApproved project fact: " + JSON.stringify({ app, fact, value });
 }
 
 function delegatedPrompt(identity, input) {
@@ -560,24 +674,22 @@ function delegatedPrompt(identity, input) {
     "Stay inside this project and follow its repository instructions.",
     input.allow_edits
       ? "Make the requested changes. Report files changed, checks run and anything blocked. Ask the initiating agent before widening scope."
-      : "Review only. Report findings and leave project files untouched.",
+      : "Review only. Report findings and leave project files untouched. Give file references for each finding, or state that you found none.",
     "",
-    input.prompt
+    input.prompt + approvedContext(identity)
   ].join("\n");
 }
 
 function processOptions(input, signal, stdinText) {
   return {
     timeoutMilliseconds: input.timeout_seconds * 1_000,
+    reportInterruption: input.reportInterruption,
     signal,
+    onActivity: input.onActivity,
     stdinText,
     waitForCleanup: input.allow_edits,
     maxOutputBytes: MAX_OUTPUT_BYTES,
-    env: {
-      ...process.env,
-      AGENT_RELAY_DEPTH: String(ROUTER_DEPTH + 1),
-      AGENT_ROUTER_DEPTH: String(ROUTER_DEPTH + 1)
-    }
+    env: providerEnvironment(process.env, ROUTER_DEPTH + 1)
   };
 }
 
@@ -611,19 +723,19 @@ function parseCodexJsonl(stdout) {
   return { sessionId, answer: failure || answer, isError };
 }
 
-function parseClaudeJson(stdout) {
+function parseClaudeJson(stdout, direct = false) {
   try {
     const value = JSON.parse(stdout);
     return {
       sessionId: value.session_id,
       answer: textValue(value.result),
-      isError: Boolean(value.is_error),
+      isError: Boolean(value.is_error) || (direct && (value.is_error !== false || !textValue(value.result)?.trim())),
       model: value.modelUsage ? Object.keys(value.modelUsage).join(", ") : undefined,
       permissionDenials: Array.isArray(value.permission_denials)
         ? value.permission_denials.slice(0, 20).map((item) => String(item?.tool_name ?? "tool")) : undefined
     };
   } catch {
-    return { answer: stdout.trim(), isError: false };
+    return { answer: direct ? "Claude returned an invalid result." : stdout.trim(), isError: direct };
   }
 }
 
@@ -759,31 +871,7 @@ function describeConfiguration(loaded) {
   return {
     configured: Boolean(loaded),
     config_path: CONFIG_PATH,
-    project_count: loaded?.config.projects.length ?? 0,
+    project_count: loaded?.config.projects.filter((project) => !selection.projectId || project.id === selection.projectId).length ?? 0,
     error
   };
-}
-
-function detectRelayAncestor() {
-  if (process.platform === "win32") return false;
-  let pid = process.ppid;
-  for (let depth = 0; depth < 32 && pid > 1; depth += 1) {
-    try {
-      const line = execFileSync("ps", ["-o", "ppid=,command=", "-p", String(pid)], {
-        encoding: "utf8",
-        timeout: 1_000,
-        stdio: ["ignore", "pipe", "ignore"]
-      }).trim();
-      const match = line.match(/^(\d+)\s+([\s\S]+)$/);
-      if (!match) return false;
-      const command = match[2];
-      if (/router[\\/](?:src|dist)[\\/]server\.mjs(?:\s|$)/i.test(command) && /--(?:host|target|targets)(?:\s|=)/.test(command)) {
-        return true;
-      }
-      pid = Number.parseInt(match[1], 10);
-    } catch {
-      return false;
-    }
-  }
-  return false;
 }

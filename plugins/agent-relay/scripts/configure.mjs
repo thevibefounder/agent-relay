@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import {
-  accessSync, chmodSync, constants, existsSync, lstatSync, mkdirSync,
+  accessSync, chmodSync, constants, existsSync, lstatSync, linkSync, mkdirSync,
   readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync
 } from "node:fs";
 import { homedir } from "node:os";
@@ -27,10 +27,19 @@ if (options.workspace) {
   for (const provider of providers) {
     options.agents.push(`workspace:${provider}:${provider}:collaborator:${options.allowEdits ? "write" : "read"}`);
   }
-} else if (options.allowEdits || options.withGrok) {
-  fail("--allow-edits and --with-grok require --workspace");
+  if (options.withAntigravity) options.agents.push("workspace:antigravity:antigravity:reviewer:read");
+} else if (options.allowEdits || options.withGrok || options.withAntigravity) {
+  fail("--allow-edits, --with-antigravity and --with-grok require --workspace");
 }
 
+const hasAntigravity = options.agents.some((value) => value.split(":")[2] === "antigravity");
+if (options.codexModel && !/^gpt-[a-z0-9][a-z0-9.-]{0,99}$/.test(options.codexModel)) fail("Invalid --codex-model GPT slug");
+if (hasAntigravity && !/^gemini-[a-z0-9][a-z0-9.-]{0,99}$/.test(options.antigravityModel ?? "")) {
+  fail("Antigravity requires --antigravity-model with a Gemini slug listed by agy models");
+}
+if (!hasAntigravity && (options.antigravityModel || options.cliPaths.antigravity)) {
+  fail("Configure a project-bound Antigravity identity to use Antigravity options");
+}
 let cliPaths = validateCliPaths(options.cliPaths);
 let projects;
 let backupPath;
@@ -48,6 +57,18 @@ if (options.migrateV1) {
   projects = buildProjects(options.projects, options.agents, configPath);
 }
 
+if (options.coordinator || options.claudeLogin) {
+  if (projects.length !== 1 || options.migrateV1) fail("Role setup requires one new project");
+  if (options.coordinator) {
+    if (!["codex", "claude", "grok", "gemini"].includes(options.coordinator)) fail("Unsupported coordinator");
+    projects[0].coordinator = options.coordinator;
+  }
+  if (options.claudeLogin) {
+    const workers = projects[0].agents.filter(a => a.target === "claude");
+    if (!workers.length) fail("--claude-login requires a Claude worker");
+    for (const worker of workers) worker.auth_method = "claude.ai";
+  }
+}
 const config = { version: 2, cli_paths: cliPaths, projects };
 try {
   writeConfig(configPath, config);
@@ -69,19 +90,24 @@ function parseArgs(args) {
   const result = { projects: [], agents: [], cliPaths: {}, show: false, migrateV1: false, force: false };
   for (let index = 0; index < args.length; index += 1) {
     const flag = args[index];
+    if (flag === "--claude-login") { result.claudeLogin = true; continue; }
     if (flag === "--show") { result.show = true; continue; }
     if (flag === "--migrate-v1") { result.migrateV1 = true; continue; }
     if (flag === "--force") { result.force = true; continue; }
     if (flag === "--allow-edits") { result.allowEdits = true; continue; }
+    if (flag === "--with-antigravity") { result.withAntigravity = true; continue; }
     if (flag === "--with-grok") { result.withGrok = true; continue; }
     const value = args[index + 1];
     if (!value) fail(`Missing value for ${flag}`);
     index += 1;
-    if (flag === "--project") result.projects.push(value);
+    if (flag === "--coordinator") result.coordinator = value;
+    else if (flag === "--project") result.projects.push(value);
     else if (flag === "--agent") result.agents.push(value);
     else if (flag === "--config") result.config = value;
     else if (flag === "--workspace") result.workspace = value;
-    else if (["--claude", "--codex", "--grok", "--muse"].includes(flag)) result.cliPaths[flag.slice(2)] = value;
+    else if (flag === "--antigravity-model") result.antigravityModel = value;
+    else if (flag === "--codex-model") result.codexModel = value;
+    else if (["--antigravity", "--claude", "--codex", "--grok", "--muse"].includes(flag)) result.cliPaths[flag.slice(2)] = value;
     else fail(`Unknown option: ${flag}`);
   }
   return result;
@@ -107,13 +133,16 @@ function buildProjects(projectValues, agentValues, targetConfigPath) {
     const project = projectMap.get(projectId);
     if (!project) fail(`Unknown project in --agent: ${projectId}`);
     validateId(id, "agent id");
-    if (!TARGETS.has(target)) fail(`Unknown agent target: ${target}`);
+    if (!TARGETS.has(target) && target !== "antigravity") fail(`Unknown agent target: ${target}`);
     if (!role || role.length > 100 || /[\u0000-\u001F\u007F]/.test(role)) {
       fail("Agent role must contain 1-100 characters without control characters");
     }
     if (!["read", "write"].includes(access)) fail("Agent access must be read or write");
     if (project.agents.some((agent) => agent.id === id)) fail(`Duplicate agent id in project ${projectId}: ${id}`);
-    project.agents.push({ id, target, role, can_write: access === "write" });
+    if (target === "antigravity" && access !== "read") fail("Antigravity is review-only");
+    project.agents.push({ id, target, role, can_write: access === "write",
+      ...(target === "codex" && options.codexModel && { model: options.codexModel, auth_method: "chatgpt" }),
+      ...(target === "antigravity" && { model: options.antigravityModel }) });
   }
   for (const project of projectMap.values()) {
     if (project.agents.length === 0) fail(`Project ${project.id} needs at least one --agent`);
@@ -204,7 +233,12 @@ function writeConfig(targetConfigPath, config) {
   const temporary = `${targetConfigPath}.tmp-${process.pid}`;
   writeFileSync(temporary, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600, flag: "wx" });
   chmodSync(temporary, 0o600);
-  renameSync(temporary, targetConfigPath);
+  try {
+    if (options.force || options.migrateV1) renameSync(temporary, targetConfigPath);
+    else linkSync(temporary, targetConfigPath);
+  } finally {
+    if (existsSync(temporary)) unlinkSync(temporary);
+  }
 }
 
 function authorizedDirectory(value, targetConfigPath) {

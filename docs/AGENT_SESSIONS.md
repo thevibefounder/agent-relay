@@ -27,3 +27,16 @@
 - Tested from an isolated macOS home and PATH with all three tools absent: Node v24.22.3, Claude Code 2.1.329 and Codex 0.170.0 installed and both Relay registrations/discovery passed. The freshly installed Node and Claude completed a real read-only Bedrock review with a bound result, no permission denials and unchanged fixture files.
 - Verified the terminal handoff with mock sign-in commands, existing-provider skip, shell-content preservation and duplicate-hook prevention. Full source/bundle suites, package validation, shell syntax and credential/personal-path scans passed. Browser sign-in itself remains an attendee action; tests do not sign into new accounts.
 - Final public-command test also passed from an anonymous download into a second fresh home with all three tools absent from PATH. It installed all prerequisites, registered both CLIs and completed a real Bedrock review using the newly installed runtime and Claude. In the noninteractive test, browser sign-in was correctly deferred for the attendee; no new accounts were authenticated. Notified the workshop slide owner that prerequisite installation is automatic.
+
+## 2026-12-02 — Codex — Public runtime update
+
+- Added project setup, explicit provider bindings, local app permissions, optional checkpoint recovery and updated stdio bundles. Documented policy migration and retained the pinned workshop installer. Adopted the MIT License.
+- Both bundles rebuilt reproducibly. Package validation and installer syntax checks passed. Full source and bundle dispatch tests still require a top-level session because nested Relay dispatch is blocked.
+
+## 2026-12-02 — Public edition engineer — Direct-account migration
+
+- Clarified single-identity migration and project-bound job handling. Verified Claude and Codex binding updates independently against a multi-project policy and checked backup restoration. The focused regression and package validation passed.
+
+## 2026-12-02 — public-engineer — Public fixture privacy
+
+- Replaced the inherited project identifier in the configuration test with a synthetic fixture. Reviewed the current tree for private identifiers, personal paths and emails. The focused configuration and migration test passed.

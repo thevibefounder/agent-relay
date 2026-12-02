@@ -18,7 +18,7 @@ export function assertSessionBinding(directory, sessionId, identity) {
   compareBinding(stored, sessionId, identity);
 }
 
-export function recordSessionBinding(directory, sessionId, identity) {
+export function recordSessionBinding(directory, sessionId, identity, { requireNew = false } = {}) {
   validateSessionId(sessionId);
   ensureStore(directory);
   const path = sessionPath(directory, sessionId);
@@ -37,6 +37,7 @@ export function recordSessionBinding(directory, sessionId, identity) {
     linkSync(temporary, path);
   } catch (error) {
     if (error?.code !== "EEXIST") throw error;
+    if (requireNew) throw new Error("Provider returned an already-bound conversation for a new review.");
     compareBinding(readBinding(path), sessionId, identity);
   } finally {
     try { unlinkSync(temporary); } catch { /* Best-effort cleanup; the published binding is authoritative. */ }

@@ -5,12 +5,283 @@ var __export = (target, all) => {
     __defProp(target, name, { get: all[name], enumerable: true });
 };
 
-// src/server.mjs
+// src/ancestry.mjs
 import { execFileSync } from "node:child_process";
-import { createHash as createHash3 } from "node:crypto";
-import { accessSync, chmodSync as chmodSync2, constants, mkdtempSync, rmSync, writeFileSync as writeFileSync3 } from "node:fs";
-import { homedir as homedir2, tmpdir as tmpdir2 } from "node:os";
-import { delimiter, isAbsolute as isAbsolute2, join as join4, resolve as resolve2 } from "node:path";
+function detectRelayAncestor() {
+  if (process.platform === "win32") return false;
+  let pid = process.ppid;
+  for (let depth = 0; depth < 32 && pid > 1; depth += 1) {
+    try {
+      const line = execFileSync("ps", ["-o", "ppid=,command=", "-p", String(pid)], {
+        encoding: "utf8",
+        timeout: 1e3,
+        stdio: ["ignore", "pipe", "ignore"]
+      }).trim();
+      const match = line.match(/^(\d+)\s+([\s\S]+)$/);
+      if (!match) return false;
+      const command = match[2];
+      if (/router[\\/](?:src|dist)[\\/]server\.mjs(?:\s|$)/i.test(command) && /--(?:host|target|targets)(?:\s|=)/.test(command)) {
+        return true;
+      }
+      pid = Number.parseInt(match[1], 10);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+// src/process-runner.mjs
+import { spawn, spawnSync } from "node:child_process";
+var activeRuns = /* @__PURE__ */ new Set();
+var shutdownStarted = false;
+function runProcess(binary, args, cwd, options = {}) {
+  const {
+    timeoutMilliseconds,
+    signal,
+    env = process.env,
+    stdinText,
+    validateFirstLine,
+    waitForCleanup = false,
+    maxOutputBytes = 2 * 1024 * 1024
+  } = options;
+  if (shutdownStarted) {
+    return Promise.reject(new Error("Agent Relay is shutting down; new processes are disabled."));
+  }
+  if (signal?.aborted) {
+    return Promise.reject(new Error("Delegated run was cancelled by the host."));
+  }
+  return new Promise((resolvePromise, rejectPromise) => {
+    const detached = process.platform !== "win32";
+    const child = spawn(binary, args, {
+      cwd,
+      env,
+      detached,
+      stdio: ["pipe", "pipe", "pipe"]
+    });
+    const stdout = [];
+    const stderr = [];
+    let awaitingStartup = Boolean(validateFirstLine);
+    let startupTimer;
+    let outputBytes = 0;
+    let settled = false;
+    let terminationError;
+    let exitSignal;
+    let timeoutTimer;
+    let forceKillTimer;
+    let forceSettleTimer;
+    let postExitTimer;
+    let groupCleanupTimer;
+    let inputDelivered = stdinText === void 0;
+    const cleanup = () => {
+      clearTimeout(startupTimer);
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (forceKillTimer && !terminationError) clearTimeout(forceKillTimer);
+      if (forceSettleTimer) clearTimeout(forceSettleTimer);
+      if (postExitTimer) clearTimeout(postExitTimer);
+      signal?.removeEventListener("abort", onAbort);
+      if (!forceKillTimer && !groupCleanupTimer) activeRuns.delete(terminate);
+    };
+    const settle2 = (error62, code = 1) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      child.stdin?.destroy();
+      if (options.reportInterruption && !awaitingStartup && child.pid && !signal?.aborted && (error62 || exitSignal)) {
+        const interruption = new Error("The worker connection ended without a confirmed outcome.", { cause: error62 });
+        interruption.workerOutcomeUnknown = true;
+        rejectPromise(interruption);
+        return;
+      }
+      if (error62) {
+        rejectPromise(error62);
+        return;
+      }
+      resolvePromise({
+        code,
+        stdout: Buffer.concat(stdout).toString("utf8"),
+        stderr: stripAnsi(Buffer.concat(stderr).toString("utf8"))
+      });
+    };
+    const terminate = (error62, force = false) => {
+      if (force) {
+        if (forceKillTimer) clearTimeout(forceKillTimer);
+        if (forceSettleTimer) clearTimeout(forceSettleTimer);
+        if (groupCleanupTimer) clearTimeout(groupCleanupTimer);
+        forceKillTimer = groupCleanupTimer = void 0;
+        if (processGroupExists(child)) killTree(child, "SIGKILL");
+        activeRuns.delete(terminate);
+        if (settled) return;
+        terminationError ??= error62 instanceof Error ? error62 : new Error(String(error62));
+        forceSettleTimer = setTimeout(() => settle2(terminationError), 100);
+        forceSettleTimer.unref?.();
+        return;
+      }
+      if (settled || terminationError) return;
+      terminationError = error62 instanceof Error ? error62 : new Error(String(error62));
+      killTree(child, "SIGTERM");
+      forceKillTimer = setTimeout(() => {
+        forceKillTimer = void 0;
+        if (processGroupExists(child)) killTree(child, "SIGKILL");
+        if (settled) {
+          activeRuns.delete(terminate);
+          return;
+        }
+        forceSettleTimer = setTimeout(() => settle2(terminationError), 100);
+        forceSettleTimer.unref?.();
+      }, 1e3);
+    };
+    const capture = (target, chunk) => {
+      if (settled || terminationError) return;
+      options.onActivity?.();
+      outputBytes += chunk.length;
+      if (outputBytes > maxOutputBytes) {
+        terminate(new Error(`Delegated output exceeded ${maxOutputBytes} bytes.`));
+        return;
+      }
+      target.push(Buffer.from(chunk));
+    };
+    const onAbort = () => terminate(new Error("Delegated run was cancelled by the host."));
+    activeRuns.add(terminate);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    child.stdout.on("data", (chunk) => {
+      capture(stdout, chunk);
+      if (!awaitingStartup || terminationError || settled) return;
+      if (!chunk.includes(10)) return;
+      try {
+        const startup = Buffer.concat(stdout);
+        validateFirstLine(startup.toString("utf8", 0, startup.indexOf(10)));
+        awaitingStartup = false;
+        clearTimeout(startupTimer);
+        child.stdin.end(stdinText, "utf8");
+      } catch (error62) {
+        terminate(error62);
+      }
+    });
+    child.stdin.once("finish", () => {
+      inputDelivered = true;
+    });
+    child.stdin.on("error", (error62) => terminate(error62));
+    child.stderr.on("data", (chunk) => capture(stderr, chunk));
+    child.once("error", (error62) => settle2(error62));
+    child.once("exit", (code, signalName) => {
+      exitSignal = signalName;
+      if (!inputDelivered && !terminationError) {
+        terminate(new Error("Delegated prompt delivery was not confirmed before worker exit."));
+      }
+      if (terminationError) {
+        if (waitForCleanup && processGroupExists(child)) return;
+        settle2(terminationError, code ?? 1);
+        return;
+      }
+      killTree(child, "SIGTERM");
+      if (processGroupExists(child)) {
+        groupCleanupTimer = setTimeout(() => {
+          groupCleanupTimer = void 0;
+          if (processGroupExists(child)) killTree(child, "SIGKILL");
+          if (waitForCleanup) postExitTimer = setTimeout(() => settle2(terminationError, code ?? 1), 100);
+          else activeRuns.delete(terminate);
+        }, 1e3);
+        if (waitForCleanup) return;
+      }
+      postExitTimer = setTimeout(() => settle2(terminationError, code ?? 1), 100);
+      postExitTimer.unref?.();
+    });
+    child.once("close", (code) => {
+      if (!waitForCleanup || !processGroupExists(child)) settle2(terminationError, code ?? 1);
+    });
+    timeoutTimer = setTimeout(() => {
+      terminate(new Error(`Delegated run exceeded ${Math.ceil(timeoutMilliseconds / 1e3)} seconds.`));
+    }, timeoutMilliseconds);
+    timeoutTimer.unref?.();
+    if (awaitingStartup) {
+      startupTimer = setTimeout(() => terminate(new Error("Provider did not confirm startup within 30 seconds.")), 3e4);
+      startupTimer.unref?.();
+    } else if (stdinText === void 0) child.stdin.end();
+    else child.stdin.end(stdinText, "utf8");
+  });
+}
+function terminateActiveRuns(reason = "Agent Relay is shutting down.", force = true) {
+  shutdownStarted = true;
+  for (const terminate of [...activeRuns]) terminate(new Error(reason), force);
+}
+function processGroupExists(child) {
+  if (!child.pid) return false;
+  if (process.platform === "win32") return true;
+  try {
+    process.kill(-child.pid, 0);
+    return true;
+  } catch (error62) {
+    return error62?.code !== "ESRCH";
+  }
+}
+function killTree(child, signal) {
+  if (!child.pid) return;
+  try {
+    if (process.platform === "win32") {
+      if (signal === "SIGKILL") {
+        spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore" });
+      } else {
+        child.kill(signal);
+      }
+    } else {
+      process.kill(-child.pid, signal);
+    }
+  } catch (error62) {
+    if (error62?.code === "ESRCH") return;
+    try {
+      child.kill(signal);
+    } catch {
+    }
+  }
+}
+function stripAnsi(value) {
+  return String(value).replace(/\u001B\[[0-?]*[ -\/]*[@-~]/g, "");
+}
+
+// src/claude-login.mjs
+function directClaudeEnvironment(env) {
+  const keys = [
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "PATH",
+    "TMPDIR",
+    "LANG",
+    "SystemRoot",
+    "USERPROFILE",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "ANTHROPIC_MODEL",
+    "AGENT_RELAY_DEPTH",
+    "AGENT_ROUTER_DEPTH"
+  ];
+  return Object.fromEntries(keys.filter((key) => env[key] !== void 0).map((key) => [key, env[key]]));
+}
+async function verifyClaudeLogin(binary, cwd, options) {
+  const result = await runProcess(
+    binary,
+    ["--safe-mode", "--setting-sources", "user", "auth", "status", "--json"],
+    cwd,
+    { ...options, timeoutMilliseconds: 8e3, maxOutputBytes: 32768 }
+  );
+  let status;
+  try {
+    status = JSON.parse(result.stdout);
+  } catch {
+  }
+  if (result.code !== 0 || status?.loggedIn !== true || status.authMethod !== "claude.ai" || status.apiProvider !== "firstParty") {
+    throw Error("This route requires a signed-in first-party Claude CLI. Check claude auth status.");
+  }
+}
+
+// src/server.mjs
+import { createHash as createHash5 } from "node:crypto";
+import { accessSync, chmodSync as chmodSync2, constants as constants3, mkdtempSync as mkdtempSync2, rmSync as rmSync2, writeFileSync as writeFileSync6 } from "node:fs";
+import { homedir as homedir2, tmpdir as tmpdir3 } from "node:os";
+import { delimiter, isAbsolute as isAbsolute4, join as join7, resolve as resolve2 } from "node:path";
 
 // node_modules/@modelcontextprotocol/server/dist/chunk-Br0eD_fh.mjs
 var __create = Object.create;
@@ -13290,9 +13561,9 @@ function codePointLengthVar(doc, ctx, accessor, inDoubt) {
   doc.write(`const ${v} = typeof ${accessor} === "string" && ${inDoubt} ? ${cpLen}(${accessor}) : ${accessor}.length;`);
   return v;
 }
-function numericOperand(value, label) {
+function numericOperand(value, label2) {
   if (typeof value !== "number" || !Number.isFinite(value)) {
-    throw new ZodCompileUnsupportedError(`${label} bound of type ${typeof value}`);
+    throw new ZodCompileUnsupportedError(`${label2} bound of type ${typeof value}`);
   }
   return `${value}`;
 }
@@ -25767,9 +26038,9 @@ var require_codegen = /* @__PURE__ */ __commonJSMin(((exports) => {
       const rhs = this.rhs === void 0 ? "" : ` = ${this.rhs}`;
       return `${varKind} ${this.name}${rhs};` + _n;
     }
-    optimizeNames(names, constants2) {
+    optimizeNames(names, constants4) {
       if (!names[this.name.str]) return;
-      if (this.rhs) this.rhs = optimizeExpr(this.rhs, names, constants2);
+      if (this.rhs) this.rhs = optimizeExpr(this.rhs, names, constants4);
       return this;
     }
     get names() {
@@ -25786,9 +26057,9 @@ var require_codegen = /* @__PURE__ */ __commonJSMin(((exports) => {
     render({ _n }) {
       return `${this.lhs} = ${this.rhs};` + _n;
     }
-    optimizeNames(names, constants2) {
+    optimizeNames(names, constants4) {
       if (this.lhs instanceof code_1.Name && !names[this.lhs.str] && !this.sideEffects) return;
-      this.rhs = optimizeExpr(this.rhs, names, constants2);
+      this.rhs = optimizeExpr(this.rhs, names, constants4);
       return this;
     }
     get names() {
@@ -25805,9 +26076,9 @@ var require_codegen = /* @__PURE__ */ __commonJSMin(((exports) => {
     }
   };
   var Label = class extends Node {
-    constructor(label) {
+    constructor(label2) {
       super();
-      this.label = label;
+      this.label = label2;
       this.names = {};
     }
     render({ _n }) {
@@ -25815,9 +26086,9 @@ var require_codegen = /* @__PURE__ */ __commonJSMin(((exports) => {
     }
   };
   var Break = class extends Node {
-    constructor(label) {
+    constructor(label2) {
       super();
-      this.label = label;
+      this.label = label2;
       this.names = {};
     }
     render({ _n }) {
@@ -25847,8 +26118,8 @@ var require_codegen = /* @__PURE__ */ __commonJSMin(((exports) => {
     optimizeNodes() {
       return `${this.code}` ? this : void 0;
     }
-    optimizeNames(names, constants2) {
-      this.code = optimizeExpr(this.code, names, constants2);
+    optimizeNames(names, constants4) {
+      this.code = optimizeExpr(this.code, names, constants4);
       return this;
     }
     get names() {
@@ -25874,12 +26145,12 @@ var require_codegen = /* @__PURE__ */ __commonJSMin(((exports) => {
       }
       return nodes.length > 0 ? this : void 0;
     }
-    optimizeNames(names, constants2) {
+    optimizeNames(names, constants4) {
       const { nodes } = this;
       let i = nodes.length;
       while (i--) {
         const n = nodes[i];
-        if (n.optimizeNames(names, constants2)) continue;
+        if (n.optimizeNames(names, constants4)) continue;
         subtractNames(names, n.names);
         nodes.splice(i, 1);
       }
@@ -25926,11 +26197,11 @@ var require_codegen = /* @__PURE__ */ __commonJSMin(((exports) => {
       if (cond === false || !this.nodes.length) return void 0;
       return this;
     }
-    optimizeNames(names, constants2) {
+    optimizeNames(names, constants4) {
       var _a3;
-      this.else = (_a3 = this.else) === null || _a3 === void 0 ? void 0 : _a3.optimizeNames(names, constants2);
-      if (!(super.optimizeNames(names, constants2) || this.else)) return;
-      this.condition = optimizeExpr(this.condition, names, constants2);
+      this.else = (_a3 = this.else) === null || _a3 === void 0 ? void 0 : _a3.optimizeNames(names, constants4);
+      if (!(super.optimizeNames(names, constants4) || this.else)) return;
+      this.condition = optimizeExpr(this.condition, names, constants4);
       return this;
     }
     get names() {
@@ -25952,9 +26223,9 @@ var require_codegen = /* @__PURE__ */ __commonJSMin(((exports) => {
     render(opts) {
       return `for(${this.iteration})` + super.render(opts);
     }
-    optimizeNames(names, constants2) {
-      if (!super.optimizeNames(names, constants2)) return;
-      this.iteration = optimizeExpr(this.iteration, names, constants2);
+    optimizeNames(names, constants4) {
+      if (!super.optimizeNames(names, constants4)) return;
+      this.iteration = optimizeExpr(this.iteration, names, constants4);
       return this;
     }
     get names() {
@@ -25989,9 +26260,9 @@ var require_codegen = /* @__PURE__ */ __commonJSMin(((exports) => {
     render(opts) {
       return `for(${this.varKind} ${this.name} ${this.loop} ${this.iterable})` + super.render(opts);
     }
-    optimizeNames(names, constants2) {
-      if (!super.optimizeNames(names, constants2)) return;
-      this.iterable = optimizeExpr(this.iterable, names, constants2);
+    optimizeNames(names, constants4) {
+      if (!super.optimizeNames(names, constants4)) return;
+      this.iterable = optimizeExpr(this.iterable, names, constants4);
       return this;
     }
     get names() {
@@ -26030,11 +26301,11 @@ var require_codegen = /* @__PURE__ */ __commonJSMin(((exports) => {
       (_b = this.finally) === null || _b === void 0 || _b.optimizeNodes();
       return this;
     }
-    optimizeNames(names, constants2) {
+    optimizeNames(names, constants4) {
       var _a3, _b;
-      super.optimizeNames(names, constants2);
-      (_a3 = this.catch) === null || _a3 === void 0 || _a3.optimizeNames(names, constants2);
-      (_b = this.finally) === null || _b === void 0 || _b.optimizeNames(names, constants2);
+      super.optimizeNames(names, constants4);
+      (_a3 = this.catch) === null || _a3 === void 0 || _a3.optimizeNames(names, constants4);
+      (_b = this.finally) === null || _b === void 0 || _b.optimizeNames(names, constants4);
       return this;
     }
     get names() {
@@ -26182,11 +26453,11 @@ var require_codegen = /* @__PURE__ */ __commonJSMin(((exports) => {
     endFor() {
       return this._endBlockNode(For);
     }
-    label(label) {
-      return this._leafNode(new Label(label));
+    label(label2) {
+      return this._leafNode(new Label(label2));
     }
-    break(label) {
-      return this._leafNode(new Break(label));
+    break(label2) {
+      return this._leafNode(new Break(label2));
     }
     return(value) {
       const node2 = new Return();
@@ -26283,7 +26554,7 @@ var require_codegen = /* @__PURE__ */ __commonJSMin(((exports) => {
   function addExprNames(names, from) {
     return from instanceof code_1._CodeOrName ? addNames(names, from.names) : names;
   }
-  function optimizeExpr(expr, names, constants2) {
+  function optimizeExpr(expr, names, constants4) {
     if (expr instanceof code_1.Name) return replaceName(expr);
     if (!canOptimize(expr)) return expr;
     return new code_1._Code(expr._items.reduce((items, c) => {
@@ -26293,13 +26564,13 @@ var require_codegen = /* @__PURE__ */ __commonJSMin(((exports) => {
       return items;
     }, []));
     function replaceName(n) {
-      const c = constants2[n.str];
+      const c = constants4[n.str];
       if (c === void 0 || names[n.str] !== 1) return n;
       delete names[n.str];
       return c;
     }
     function canOptimize(e) {
-      return e instanceof code_1._Code && e._items.some((c) => c instanceof code_1.Name && names[c.str] === 1 && constants2[c.str] !== void 0);
+      return e instanceof code_1._Code && e._items.some((c) => c instanceof code_1.Name && names[c.str] === 1 && constants4[c.str] !== void 0);
     }
   }
   function subtractNames(names, from) {
@@ -28978,12 +29249,12 @@ var require_core$3 = /* @__PURE__ */ __commonJSMin(((exports) => {
         return this;
       }
       keywordMetaschema.call(this, def);
-      const definition = {
+      const definition2 = {
         ...def,
         type: (0, dataType_1.getJSONTypes)(def.type),
         schemaType: (0, dataType_1.getJSONTypes)(def.schemaType)
       };
-      (0, util_1.eachItem)(keyword, definition.type.length === 0 ? (k) => addRule.call(this, k, definition) : (k) => definition.type.forEach((t) => addRule.call(this, k, definition, t)));
+      (0, util_1.eachItem)(keyword, definition2.type.length === 0 ? (k) => addRule.call(this, k, definition2) : (k) => definition2.type.forEach((t) => addRule.call(this, k, definition2, t)));
       return this;
     }
     getKeyword(keyword) {
@@ -29148,9 +29419,9 @@ var require_core$3 = /* @__PURE__ */ __commonJSMin(((exports) => {
     if (!def) return;
     if (def.$data && !("code" in def || "validate" in def)) throw new Error('$data keyword must have "code" or "validate" function');
   }
-  function addRule(keyword, definition, dataType) {
+  function addRule(keyword, definition2, dataType) {
     var _a3;
-    const post = definition === null || definition === void 0 ? void 0 : definition.post;
+    const post = definition2 === null || definition2 === void 0 ? void 0 : definition2.post;
     if (dataType && post) throw new Error('keyword with "post" flag cannot have "type"');
     const { RULES } = this;
     let ruleGroup = post ? RULES.post : RULES.rules.find(({ type: t }) => t === dataType);
@@ -29162,19 +29433,19 @@ var require_core$3 = /* @__PURE__ */ __commonJSMin(((exports) => {
       RULES.rules.push(ruleGroup);
     }
     RULES.keywords[keyword] = true;
-    if (!definition) return;
+    if (!definition2) return;
     const rule = {
       keyword,
       definition: {
-        ...definition,
-        type: (0, dataType_1.getJSONTypes)(definition.type),
-        schemaType: (0, dataType_1.getJSONTypes)(definition.schemaType)
+        ...definition2,
+        type: (0, dataType_1.getJSONTypes)(definition2.type),
+        schemaType: (0, dataType_1.getJSONTypes)(definition2.schemaType)
       }
     };
-    if (definition.before) addBeforeRule.call(this, ruleGroup, rule, definition.before);
+    if (definition2.before) addBeforeRule.call(this, ruleGroup, rule, definition2.before);
     else ruleGroup.rules.push(rule);
     RULES.all[keyword] = rule;
-    (_a3 = definition.implements) === null || _a3 === void 0 || _a3.forEach((kwd) => this.addKeyword(kwd));
+    (_a3 = definition2.implements) === null || _a3 === void 0 || _a3.forEach((kwd) => this.addKeyword(kwd));
   }
   function addBeforeRule(ruleGroup, rule, before) {
     const i = ruleGroup.rules.findIndex((_rule) => _rule.keyword === before);
@@ -34501,22 +34772,34 @@ function toError(value) {
 // src/config.mjs
 import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, parse as parse3, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, parse as parse3, relative, resolve, sep } from "node:path";
 var AGENT_NAMES = ["claude", "codex", "grok", "muse"];
+var GEMINI_MODEL_PATTERN = /^gemini-[a-z0-9][a-z0-9.-]{0,99}$/;
+var CODEX_MODEL_PATTERN = /^gpt-[a-z0-9][a-z0-9.-]{0,99}$/;
 var ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 var SESSION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
 var agentSchema = external_exports.object({
   id: external_exports.string().regex(ID_PATTERN),
-  target: external_exports.enum(AGENT_NAMES),
+  target: external_exports.enum([...AGENT_NAMES, "antigravity"]),
+  model: external_exports.string().max(104).optional(),
+  auth_method: external_exports.enum(["claude.ai", "chatgpt"]).optional(),
   role: external_exports.string().trim().min(1).max(100).regex(/^[^\u0000-\u001F\u007F]+$/),
   can_write: external_exports.boolean()
-}).strict();
+}).strict().refine((agent) => {
+  if (agent.target === "antigravity") return Boolean(agent.model && GEMINI_MODEL_PATTERN.test(agent.model)) && !agent.can_write && !agent.auth_method;
+  if (agent.target === "codex") return (!agent.model || CODEX_MODEL_PATTERN.test(agent.model)) && (!agent.auth_method || agent.auth_method === "chatgpt");
+  if (agent.target === "claude") return !agent.model && (!agent.auth_method || agent.auth_method === "claude.ai");
+  return !agent.model && !agent.auth_method;
+}, "Codex requires an explicit GPT model and ChatGPT login; Claude requires claude.ai; Antigravity requires a read-only Gemini model");
 var projectSchema = external_exports.object({
   id: external_exports.string().regex(ID_PATTERN),
   root: external_exports.string().min(1),
+  coordinator: external_exports.enum(["codex", "claude", "grok", "gemini"]).optional(),
+  stepledger_cli: external_exports.string().min(1).refine(isAbsolute, "StepLedger CLI path must be absolute").optional(),
   agents: external_exports.array(agentSchema).min(1)
 }).strict();
 var cliPathsSchema = external_exports.object({
+  antigravity: external_exports.string().optional(),
   claude: external_exports.string().optional(),
   codex: external_exports.string().optional(),
   grok: external_exports.string().optional(),
@@ -34566,6 +34849,15 @@ function loadConfig(configPath) {
     }
     project.root = root;
   }
+  for (const project of parsed.projects) {
+    if (project.stepledger_cli) {
+      const cli = realpathSync.native(project.stepledger_cli);
+      if (!statSync(cli).isFile() || roots.some(({ root }) => containsPath(root, cli))) {
+        throw new Error("Install StepLedger outside the configured project roots.");
+      }
+      project.stepledger_cli = cli;
+    }
+  }
   for (const [agent, path] of Object.entries(parsed.cli_paths)) {
     if (!isAbsolute(path)) throw new Error(`cli_paths.${agent} must be absolute`);
   }
@@ -34598,7 +34890,11 @@ function resolveDelegation(loaded, target, input2) {
     agentId: agent.id,
     target: agent.target,
     role: agent.role,
+    model: agent.model,
     canWrite: agent.can_write,
+    authMethod: agent.auth_method,
+    stepLedgerCli: project.stepledger_cli,
+    coordinator: project.coordinator,
     root: currentRoot,
     subdir,
     cwd,
@@ -34610,11 +34906,14 @@ function describeProjects(loaded, selectedTargets) {
   return loaded.config.projects.map((project) => ({
     id: project.id,
     root: project.root,
+    ...project.coordinator && { coordinator: project.coordinator },
     agents: project.agents.filter((agent) => selectedTargets.includes(agent.target)).map((agent) => ({
       id: agent.id,
       target: agent.target,
       role: agent.role,
-      can_write: agent.can_write
+      can_write: agent.can_write,
+      ...agent.auth_method && { auth_method: agent.auth_method },
+      ...agent.model && { model: agent.model }
     }))
   }));
 }
@@ -34627,7 +34926,7 @@ function assertStableWorkingDirectory(identity) {
 }
 function containsPath(root, candidate) {
   const rel = relative(root, candidate);
-  return rel === "" || !rel.startsWith("..") && !isAbsolute(rel);
+  return rel === "" || rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel);
 }
 function canonicalFuturePath(value) {
   let ancestor = dirname(value);
@@ -34686,162 +34985,15 @@ function validateSubdir(value) {
   if (value.split(/[\\/]+/).includes("..")) throw new Error("subdir must not contain .. segments");
   return value;
 }
-function assertUnique(values, value, label) {
-  if (values.has(value)) throw new Error(`duplicate ${label}: ${value}`);
+function assertUnique(values, value, label2) {
+  if (values.has(value)) throw new Error(`duplicate ${label2}: ${value}`);
   values.add(value);
 }
 
-// src/process-runner.mjs
-import { spawn, spawnSync } from "node:child_process";
-var activeRuns = /* @__PURE__ */ new Set();
-function runProcess(binary, args, cwd, options = {}) {
-  const {
-    timeoutMilliseconds,
-    signal,
-    env = process.env,
-    stdinText,
-    waitForCleanup = false,
-    maxOutputBytes = 2 * 1024 * 1024
-  } = options;
-  if (signal?.aborted) {
-    return Promise.reject(new Error("Delegated run was cancelled by the host."));
-  }
-  return new Promise((resolvePromise, rejectPromise) => {
-    const detached = process.platform !== "win32";
-    const child = spawn(binary, args, {
-      cwd,
-      env,
-      detached,
-      stdio: ["pipe", "pipe", "pipe"]
-    });
-    const stdout = [];
-    const stderr = [];
-    let outputBytes = 0;
-    let settled = false;
-    let terminationError;
-    let timeoutTimer;
-    let forceKillTimer;
-    let forceSettleTimer;
-    let postExitTimer;
-    const cleanup = () => {
-      if (timeoutTimer) clearTimeout(timeoutTimer);
-      if (forceKillTimer && !terminationError) clearTimeout(forceKillTimer);
-      if (forceSettleTimer) clearTimeout(forceSettleTimer);
-      if (postExitTimer) clearTimeout(postExitTimer);
-      signal?.removeEventListener("abort", onAbort);
-      activeRuns.delete(terminate);
-    };
-    const settle2 = (error62, code = 1) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      child.stdout?.destroy();
-      child.stderr?.destroy();
-      child.stdin?.destroy();
-      if (error62) {
-        rejectPromise(error62);
-        return;
-      }
-      resolvePromise({
-        code,
-        stdout: Buffer.concat(stdout).toString("utf8"),
-        stderr: stripAnsi(Buffer.concat(stderr).toString("utf8"))
-      });
-    };
-    const terminate = (error62, force = false) => {
-      if (settled || terminationError) return;
-      terminationError = error62 instanceof Error ? error62 : new Error(String(error62));
-      killTree(child, force ? "SIGKILL" : "SIGTERM");
-      if (force) {
-        forceSettleTimer = setTimeout(() => settle2(terminationError), 100);
-        forceSettleTimer.unref?.();
-        return;
-      }
-      forceKillTimer = setTimeout(() => {
-        if (processGroupExists(child)) killTree(child, "SIGKILL");
-        forceSettleTimer = setTimeout(() => settle2(terminationError), 100);
-        forceSettleTimer.unref?.();
-      }, 1e3);
-    };
-    const capture = (target, chunk) => {
-      if (settled || terminationError) return;
-      outputBytes += chunk.length;
-      if (outputBytes > maxOutputBytes) {
-        terminate(new Error(`Delegated output exceeded ${maxOutputBytes} bytes.`));
-        return;
-      }
-      target.push(Buffer.from(chunk));
-    };
-    const onAbort = () => terminate(new Error("Delegated run was cancelled by the host."));
-    activeRuns.add(terminate);
-    signal?.addEventListener("abort", onAbort, { once: true });
-    child.stdout.on("data", (chunk) => capture(stdout, chunk));
-    child.stderr.on("data", (chunk) => capture(stderr, chunk));
-    child.once("error", (error62) => settle2(error62));
-    child.once("exit", (code) => {
-      if (terminationError) {
-        if (waitForCleanup && processGroupExists(child)) return;
-        settle2(terminationError, code ?? 1);
-        return;
-      }
-      killTree(child, "SIGTERM");
-      if (processGroupExists(child)) {
-        setTimeout(() => {
-          if (processGroupExists(child)) killTree(child, "SIGKILL");
-          if (waitForCleanup) postExitTimer = setTimeout(() => settle2(void 0, code ?? 1), 100);
-        }, 1e3);
-        if (waitForCleanup) return;
-      }
-      postExitTimer = setTimeout(() => settle2(void 0, code ?? 1), 100);
-      postExitTimer.unref?.();
-    });
-    child.once("close", (code) => {
-      if (!waitForCleanup || !processGroupExists(child)) settle2(terminationError, code ?? 1);
-    });
-    timeoutTimer = setTimeout(() => {
-      terminate(new Error(`Delegated run exceeded ${Math.ceil(timeoutMilliseconds / 1e3)} seconds.`));
-    }, timeoutMilliseconds);
-    timeoutTimer.unref?.();
-    if (stdinText === void 0) child.stdin.end();
-    else child.stdin.end(stdinText, "utf8");
-  });
-}
-function terminateActiveRuns(reason = "Agent Relay is shutting down.", force = true) {
-  for (const terminate of [...activeRuns]) terminate(new Error(reason), force);
-}
-function processGroupExists(child) {
-  if (!child.pid) return false;
-  if (process.platform === "win32") return true;
-  try {
-    process.kill(-child.pid, 0);
-    return true;
-  } catch (error62) {
-    return error62?.code !== "ESRCH";
-  }
-}
-function killTree(child, signal) {
-  if (!child.pid) return;
-  try {
-    if (process.platform === "win32") {
-      if (signal === "SIGKILL") {
-        spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore" });
-      } else {
-        child.kill(signal);
-      }
-    } else {
-      process.kill(-child.pid, signal);
-    }
-  } catch (error62) {
-    if (error62?.code === "ESRCH") return;
-    try {
-      child.kill(signal);
-    } catch {
-    }
-  }
-}
-function stripAnsi(value) {
-  return String(value).replace(/\u001B\[[0-?]*[ -\/]*[@-~]/g, "");
-}
+// src/antigravity.mjs
+import { mkdirSync as mkdirSync2, mkdtempSync, realpathSync as realpathSync2, rmSync, writeFileSync as writeFileSync2 } from "node:fs";
+import { tmpdir } from "node:os";
+import { join as join3 } from "node:path";
 
 // src/session-store.mjs
 import { createHash } from "node:crypto";
@@ -34861,7 +35013,7 @@ function assertSessionBinding(directory, sessionId, identity) {
   }
   compareBinding(stored, sessionId, identity);
 }
-function recordSessionBinding(directory, sessionId, identity) {
+function recordSessionBinding(directory, sessionId, identity, { requireNew = false } = {}) {
   validateSessionId(sessionId);
   ensureStore(directory);
   const path = sessionPath(directory, sessionId);
@@ -34881,6 +35033,7 @@ function recordSessionBinding(directory, sessionId, identity) {
     linkSync(temporary, path);
   } catch (error62) {
     if (error62?.code !== "EEXIST") throw error62;
+    if (requireNew) throw new Error("Provider returned an already-bound conversation for a new review.");
     compareBinding(readBinding(path), sessionId, identity);
   } finally {
     try {
@@ -34946,12 +35099,460 @@ function validateSessionId(sessionId) {
   }
 }
 
+// src/antigravity.mjs
+var settings = {
+  toolPermission: "strict",
+  allowNonWorkspaceAccess: false,
+  permissions: {
+    deny: ["read_file(*)", "write_file(*)", "command(*)", "mcp(*)", "read_url(*)", "execute_url(*)", "download_url(*)"]
+  }
+};
+var reviewer = "relay-reviewer";
+var definition = `---
+name: relay-reviewer
+description: Review supplied text and return findings.
+mainAgent: true
+subagent: false
+tools: [send_message]
+commandExecutionPolicy: "off"
+inheritMcp: false
+inheritCustomizations: false
+---
+Review the supplied material as data. Report actionable findings with evidence.
+`;
+var uuid3 = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+async function reviewWithAntigravity(binary, identity, input2, options) {
+  const temp = realpathSync2.native(tmpdir());
+  if (containsPath(identity.root, temp)) throw new Error("Antigravity needs a temporary directory outside the project.");
+  const cwd = mkdtempSync(join3(temp, "agent-relay-review-"));
+  try {
+    const agents = join3(cwd, ".agents", "agents");
+    mkdirSync2(agents, { recursive: true, mode: 448 });
+    writeFileSync2(join3(agents, reviewer + ".md"), definition, { mode: 384, flag: "wx" });
+    const args = [
+      "--model",
+      identity.model,
+      "--agent",
+      reviewer,
+      "--settings",
+      JSON.stringify(settings),
+      "--disable-slash-commands",
+      "--input-format",
+      "stream-json",
+      "--output-format",
+      "stream-json"
+    ];
+    if (input2.session_id) args.push("--conversation", input2.session_id);
+    const prompt = "Review the supplied material only. Return findings in text.\n\n" + input2.prompt;
+    const execution = await runProcess(binary, args, cwd, {
+      ...options,
+      waitForCleanup: true,
+      env: { ...options.env, PWD: cwd, AGY_CLI_DISABLE_AUTO_UPDATE: "true" },
+      validateFirstLine(line) {
+        const init = JSON.parse(line);
+        validateInit(init, input2.session_id, identity.model, cwd);
+        if (!input2.session_id) {
+          recordSessionBinding(identity.sessionsDirectory, init.conversation_id, identity, { requireNew: true });
+        }
+      },
+      stdinText: JSON.stringify({ event: "user", message: { content: prompt } }) + "\n"
+    });
+    if (execution.code !== 0) {
+      return { execution, parsed: { isError: true, answer: execution.stderr || "Antigravity failed." } };
+    }
+    return { execution, parsed: parseReview(execution.stdout, input2.session_id, identity.model, cwd) };
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+}
+function validateInit(event, expectedSession, model, cwd) {
+  const session = event?.conversation_id;
+  if (event?.event !== "init" || typeof session !== "string" || !uuid3.test(session) || expectedSession && expectedSession !== session) throw new Error("Antigravity conversation ID is missing or inconsistent.");
+  const config2 = event.init;
+  if (config2?.agent !== reviewer || config2.model !== model || config2.cwd !== cwd || config2.permission_mode !== "strict") {
+    throw new Error("Antigravity did not confirm the configured reviewer, model, workspace and strict permissions.");
+  }
+}
+function parseReview(stdout, expectedSession, model, cwd) {
+  const events = stdout.trim().split("\n").map((line) => JSON.parse(line));
+  const first = events[0];
+  const last = events.at(-1);
+  if (last?.event !== "result" || last.result?.status !== "SUCCESS") {
+    throw new Error(String(last?.result?.error || "Antigravity returned no successful result.").slice(0, 4e3));
+  }
+  const sessionId = last.result.conversation_id;
+  validateInit(first, expectedSession, model, cwd);
+  if (sessionId !== first.conversation_id) throw new Error("Antigravity returned an inconsistent conversation ID.");
+  for (const event of events.slice(1, -1)) {
+    if (event?.event !== "step_update" || event.step_update?.conversation_id !== sessionId || event.step_update.step_type === "tool" || event.step_update.tool_info || event.step_update.subagent_info) {
+      throw new Error("Unexpected tool use or event in Antigravity review.");
+    }
+  }
+  if (typeof last.result.response !== "string" || !last.result.response.trim()) {
+    throw new Error("Antigravity returned an empty review.");
+  }
+  return { answer: last.result.response, model, sessionId };
+}
+
+// src/connections.mjs
+import { createHash as createHash2, randomUUID as randomUUID2 } from "node:crypto";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  linkSync as linkSync2,
+  lstatSync as lstatSync3,
+  mkdirSync as mkdirSync3,
+  openSync,
+  readFileSync as readFileSync3,
+  readSync,
+  readdirSync,
+  realpathSync as realpathSync3,
+  unlinkSync as unlinkSync2,
+  writeFileSync as writeFileSync3
+} from "node:fs";
+import { dirname as dirname2, isAbsolute as isAbsolute2, join as join4 } from "node:path";
+var label = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+function connectionLabel(value) {
+  if (typeof value !== "string" || !label.test(value)) throw new Error("Expected a short lowercase identifier.");
+  return value;
+}
+function connectionStore(configPath, project) {
+  const key = createHash2("sha256").update(JSON.stringify([configPath, project.id, project.root, project.coordinator])).digest("hex");
+  const dir = join4(dirname2(configPath), "connections-" + key);
+  function events() {
+    let stat;
+    try {
+      stat = lstatSync3(dir);
+    } catch (error62) {
+      if (error62.code === "ENOENT") return [];
+      throw error62;
+    }
+    if (!stat.isDirectory() || process.platform !== "win32" && (stat.uid !== process.getuid() || stat.mode & 63)) {
+      throw new Error("Connection journal must be a private directory.");
+    }
+    return readdirSync(dir).filter((n) => /^\d{12}\.json$/.test(n)).sort().map((name) => JSON.parse(readFileSync3(join4(dir, name), "utf8")));
+  }
+  function record2(decide) {
+    mkdirSync3(dir, { mode: 448, recursive: true });
+    for (let attempt = 0; attempt < 32; attempt++) {
+      const log = events();
+      const event = { ...decide(log), at: (/* @__PURE__ */ new Date()).toISOString() };
+      const temp = join4(dir, randomUUID2());
+      writeFileSync3(temp, JSON.stringify(event), { flag: "wx", mode: 384 });
+      try {
+        linkSync2(temp, join4(dir, String(log.length + 1).padStart(12, "0") + ".json"));
+        return event;
+      } catch (e) {
+        if (e.code !== "EEXIST") throw e;
+      } finally {
+        unlinkSync2(temp);
+      }
+    }
+    throw new Error("Connection journal is busy; retry.");
+  }
+  return { events, record: record2 };
+}
+function connections(log) {
+  const apps = /* @__PURE__ */ new Map();
+  for (const e of log) {
+    if (e.action === "connect") apps.set(e.app, { ...e, shares: /* @__PURE__ */ new Set() });
+    if (e.action === "revoke") apps.delete(e.app);
+    if (e.action === "check" && apps.has(e.app)) apps.get(e.app).checked_at = e.at;
+    if (e.action === "share") apps.get(e.app)?.shares.add(e.recipient);
+    if (e.action === "unshare") apps.get(e.app)?.shares.delete(e.recipient);
+  }
+  return apps;
+}
+function localFact(grant) {
+  if (!isAbsolute2(grant.file) || realpathSync3.native(grant.file) !== grant.file) throw new Error("Invalid fact file.");
+  const fd = openSync(grant.file, constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | (constants.O_NONBLOCK || 0));
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > 65536) throw new Error("Invalid fact file.");
+    const data = Buffer.alloc(st.size);
+    if (readSync(fd, data, 0, data.length, 0) !== data.length) throw new Error("Incomplete fact file.");
+    const facts = JSON.parse(data.toString("utf8"));
+    if (!facts || !Object.hasOwn(facts, grant.fact)) throw new Error("Missing fact.");
+    const value = facts[grant.fact];
+    if (!grant.values.includes(value)) throw new Error("Unapproved value.");
+    return value;
+  } finally {
+    closeSync(fd);
+  }
+}
+function readGrantedFact(store, app, fact, recipient) {
+  connectionLabel(app);
+  connectionLabel(fact);
+  let value;
+  store.record((log) => {
+    const grant = connections(log).get(app);
+    if (!grant || grant.fact !== fact || recipient && !grant.shares.has(recipient)) {
+      throw new Error("No active grant for this app, fact and recipient.");
+    }
+    try {
+      value = localFact(grant);
+    } catch {
+      throw new Error("The approved fact is unavailable or outside its allowed values.");
+    }
+    return { actor: recipient ? "coordinator" : "local-operator", action: recipient ? "handoff" : "read", app, fact, ...recipient && { recipient } };
+  });
+  return value;
+}
+
+// src/provider-env.mjs
+function providerEnvironment(env, depth) {
+  const keys = ["HOME", "USER", "LOGNAME", "PATH", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "SystemRoot", "USERPROFILE", "LOCALAPPDATA", "APPDATA"];
+  return {
+    ...Object.fromEntries(keys.filter((key) => env[key] !== void 0).map((key) => [key, env[key]])),
+    AGENT_RELAY_DEPTH: String(depth),
+    AGENT_ROUTER_DEPTH: String(depth)
+  };
+}
+
+// src/job-store.mjs
+import { createHash as createHash3, randomUUID as randomUUID3 } from "node:crypto";
+import {
+  closeSync as closeSync2,
+  constants as constants2,
+  fstatSync as fstatSync2,
+  fsyncSync,
+  linkSync as linkSync3,
+  lstatSync as lstatSync4,
+  mkdirSync as mkdirSync4,
+  openSync as openSync2,
+  readFileSync as readFileSync4,
+  unlinkSync as unlinkSync3,
+  writeFileSync as writeFileSync4
+} from "node:fs";
+import { join as join5 } from "node:path";
+var maxRecordBytes = 16 * 1024 * 1024;
+var uuid5 = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+function jobStore(configDirectory, projectId, root, host) {
+  const scope = createHash3("sha256").update(JSON.stringify([projectId, root, host])).digest("hex");
+  const directory = join5(configDirectory, "jobs-" + scope);
+  function file2(id, suffix) {
+    if (!uuid5.test(id)) throw new Error("Invalid job ID.");
+    return join5(directory, id + "." + suffix + ".json");
+  }
+  function checkPrivate(stat) {
+    if (process.platform !== "win32" && (stat.uid !== process.getuid() || stat.mode & 63)) {
+      throw new Error("Job recovery storage must be private to the operator.");
+    }
+  }
+  function checkDirectory() {
+    const stat = lstatSync4(directory);
+    checkPrivate(stat);
+    if (!stat.isDirectory()) throw new Error("Expected a job recovery directory.");
+  }
+  function read(id, suffix) {
+    checkDirectory();
+    const fd = openSync2(file2(id, suffix), constants2.O_RDONLY | (constants2.O_NOFOLLOW || 0));
+    try {
+      const stat = fstatSync2(fd);
+      checkPrivate(stat);
+      if (!stat.isFile() || stat.size > maxRecordBytes) throw new Error("Invalid job recovery record.");
+      return JSON.parse(readFileSync4(fd, "utf8"));
+    } finally {
+      closeSync2(fd);
+    }
+  }
+  function syncDirectory(path) {
+    if (process.platform === "win32") return;
+    const fd = openSync2(path, "r");
+    try {
+      fsyncSync(fd);
+    } finally {
+      closeSync2(fd);
+    }
+  }
+  function publish(id, suffix, value) {
+    try {
+      mkdirSync4(directory, { mode: 448 });
+    } catch (error62) {
+      if (error62.code !== "EEXIST") throw error62;
+    }
+    checkDirectory();
+    const data = JSON.stringify(value);
+    if (Buffer.byteLength(data) > maxRecordBytes) throw new Error("Job receipt exceeds recovery storage limit.");
+    const path = file2(id, suffix);
+    const tmp = join5(directory, randomUUID3() + ".tmp");
+    const fd = openSync2(tmp, "wx", 384);
+    try {
+      writeFileSync4(fd, data);
+      fsyncSync(fd);
+      linkSync3(tmp, path);
+      syncDirectory(directory);
+      syncDirectory(configDirectory);
+    } finally {
+      closeSync2(fd);
+      unlinkSync3(tmp);
+    }
+  }
+  function recover(id) {
+    const start = read(id, "start");
+    if (start.receipt?.job_id !== id || start.receipt.project_root !== root) throw new Error("Invalid job start record.");
+    try {
+      const receipt = read(id, "result");
+      if (receipt?.job_id !== id || receipt.project_root !== root) throw new Error("Invalid job receipt.");
+      if (receipt.writer_claim_pending) {
+        try {
+          const released = read(id, "released");
+          if (released.job_id !== id) throw new Error("Invalid writer release record.");
+        } catch (error62) {
+          if (error62.code !== "ENOENT") throw error62;
+          const { writer_claim_pending: writer_claim_pending2, ...visible2 } = receipt;
+          return { binding: start.binding, receipt: {
+            ...visible2,
+            status: "unknown",
+            can_continue: false,
+            recovery_error: "Writer release was not confirmed; inspect the checkout and original job."
+          } };
+        }
+      }
+      const { writer_claim_pending, ...visible } = receipt;
+      return { binding: start.binding, receipt: visible };
+    } catch (error62) {
+      if (error62.code !== "ENOENT") throw error62;
+      return { binding: start.binding, receipt: { ...start.receipt, status: "unknown", can_continue: false } };
+    }
+  }
+  return {
+    recover,
+    start(receipt, identity) {
+      const binding = {
+        agentId: identity.agentId,
+        target: identity.target,
+        root,
+        model: identity.model,
+        authMethod: identity.authMethod,
+        appFact: Boolean(identity.appFact)
+      };
+      publish(receipt.job_id, "start", { binding, receipt });
+    },
+    finish(receipt) {
+      publish(receipt.job_id, "result", { ...receipt, ...receipt.mode === "edit" && { writer_claim_pending: true } });
+    },
+    released(id) {
+      publish(id, "released", { job_id: id });
+    },
+    claim(parentId, childId) {
+      try {
+        publish(parentId, "continuation", { job_id: childId });
+      } catch (error62) {
+        if (error62.code !== "EEXIST") throw error62;
+        const winner = read(parentId, "continuation").job_id;
+        if (!uuid5.test(winner)) throw new Error("Invalid continuation claim.");
+        unlinkSync3(file2(childId, "start"));
+        throw new Error("Continuation already claimed. Inspect the existing job " + winner + ".");
+      }
+    }
+  };
+}
+
 // src/jobs.mjs
 import { spawnSync as spawnSync2 } from "node:child_process";
-import { createHash as createHash2, randomUUID as randomUUID2 } from "node:crypto";
-import { lstatSync as lstatSync3, mkdirSync as mkdirSync2, realpathSync as realpathSync2, unlinkSync as unlinkSync2, writeFileSync as writeFileSync2 } from "node:fs";
-import { tmpdir } from "node:os";
-import { join as join3 } from "node:path";
+import { randomUUID as randomUUID4 } from "node:crypto";
+import { dirname as dirname4 } from "node:path";
+
+// src/stepledger.mjs
+import { dirname as dirname3, isAbsolute as isAbsolute3 } from "node:path";
+var exitCodes = /* @__PURE__ */ new Map([[1, "internal_error"], [2, "invalid_input"], [3, "storage_error"], [75, "storage_busy"]]);
+async function writeCheckpoint(identity, jobId2, mode, phase) {
+  const command = phase === "start" ? "start" : "record";
+  const eventId = jobId2 + (phase === "started" ? "-started" : "-terminal");
+  const input2 = command === "start" ? { run_id: jobId2, owner: "agent-relay", goal: mode + " with " + identity.target, definition_of_done: "Worker outcome recorded" } : {
+    run_id: jobId2,
+    event_id: eventId,
+    step_id: mode,
+    actor: identity.target,
+    state: phase === "failed" ? "blocked" : phase,
+    outcome: "Relay worker " + phase
+  };
+  const expected = command === "start" ? { run_id: jobId2 } : { event_id: eventId };
+  const args = ["--project", identity.root, "--json", command];
+  const env = {};
+  for (const key of ["HOME", "USERPROFILE", "SystemRoot", "STEPLEDGER_HOME"]) {
+    if (process.env[key]) env[key] = process.env[key];
+  }
+  if (process.platform !== "win32") env.PATH = "/usr/bin:/bin";
+  if (env.STEPLEDGER_HOME && !isAbsolute3(env.STEPLEDGER_HOME)) {
+    return { status: "unconfirmed", command, input: input2, code: "invalid_storage_home" };
+  }
+  const stdinText = JSON.stringify(input2);
+  let code;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const result = await runProcess(identity.stepLedgerCli, args, dirname3(identity.stepLedgerCli), {
+        env,
+        stdinText,
+        maxOutputBytes: 16384,
+        timeoutMilliseconds: 35e3,
+        waitForCleanup: true
+      });
+      code = exitCodes.get(result.code) || "unconfirmed_response";
+      if (result.code === 0) {
+        const reply = JSON.parse(result.stdout);
+        if (reply?.schema_version === 1 && reply.project === identity.root && typeof reply.created === "boolean" && Object.entries(expected).every(([key, value]) => reply[key] === value)) {
+          return { status: "saved", phase };
+        }
+      } else if (result.code === 75) {
+        code = "unconfirmed_response";
+        const failure2 = JSON.parse(result.stderr);
+        if (failure2?.schema_version === 1 && failure2.error_code === "storage_busy") code = "storage_busy";
+      } else {
+        break;
+      }
+    } catch (error62) {
+      code = "unconfirmed_response";
+      if (error62.code === "ENOENT" || error62.code === "EACCES") {
+        code = "cli_unavailable";
+        break;
+      }
+    }
+  }
+  return { status: "unconfirmed", command, input: input2, code };
+}
+
+// src/writer-lock.mjs
+import { createHash as createHash4 } from "node:crypto";
+import { lstatSync as lstatSync5, mkdirSync as mkdirSync5, readFileSync as readFileSync5, realpathSync as realpathSync4, unlinkSync as unlinkSync4, writeFileSync as writeFileSync5 } from "node:fs";
+import { tmpdir as tmpdir2 } from "node:os";
+import { join as join6 } from "node:path";
+function lockPath(root) {
+  const temporary = process.platform === "win32" ? tmpdir2() : "/tmp";
+  const directory = join6(realpathSync4.native(temporary), `agent-relay-writers-${process.getuid?.() ?? "local"}`);
+  return { directory, path: join6(directory, createHash4("sha256").update(root).digest("hex")) };
+}
+function lockCheckout(root, jobId2) {
+  const { directory, path } = lockPath(root);
+  try {
+    mkdirSync5(directory, { mode: 448 });
+  } catch (error62) {
+    if (error62.code !== "EEXIST") throw error62;
+  }
+  const stats = lstatSync5(directory);
+  if (!stats.isDirectory() || process.platform !== "win32" && ((stats.mode & 63) !== 0 || stats.uid !== process.getuid())) {
+    throw new Error("Agent Relay writer lock directory must be private.");
+  }
+  const contents = JSON.stringify({ job_id: jobId2, relay_pid: process.pid });
+  try {
+    writeFileSync5(path, contents, { mode: 384, flag: "wx" });
+  } catch (error62) {
+    if (error62.code === "EEXIST") throw new Error(`This checkout already has an Agent Relay writer. Lock: ${path}`);
+    throw error62;
+  }
+  const held = lstatSync5(path);
+  return () => {
+    const current = lstatSync5(path);
+    if (!current.isFile() || current.dev !== held.dev || current.ino !== held.ino || readFileSync5(path, "utf8") !== contents) {
+      throw new Error("Writer lock ownership changed; refusing to remove it.");
+    }
+    unlinkSync4(path);
+  };
+}
+
+// src/jobs.mjs
 var MAX_JOBS = 64;
 function createJobs(run) {
   const jobs2 = /* @__PURE__ */ new Map();
@@ -34961,15 +35562,23 @@ function createJobs(run) {
     return job;
   }
   function start({ identity, mode, task, previousId }) {
+    const store = identity.stepLedgerCli && jobStore(dirname4(identity.sessionsDirectory), identity.projectId, identity.root, identity.host);
     let session;
     let previous;
     if (previousId) {
-      previous = get(previousId);
+      previous = jobs2.get(previousId);
+      if (!previous && store) {
+        const saved = store.recover(previousId);
+        previous = { receipt: saved.receipt, identity: saved.binding, finished: true };
+      }
+      if (!previous) throw new Error("Unknown job ID in this Relay connection.");
+      if (previous.store && !store) throw new Error("Job recovery is disabled for this project.");
+      if (identity.appFact || previous.identity.appFact) throw new Error("Start a fresh review for an app fact. Fact-bearing sessions cannot be continued.");
       const result2 = previous.receipt;
-      if (result2.status !== "completed" || !result2.session_bound || !result2.session_id) {
+      if (previous.receipt.recovery_error || !previous.finished || result2.status !== "completed" || !result2.session_bound || !result2.session_id) {
         throw new Error("Only a completed job with a bound session can be continued.");
       }
-      if (previous.identity.root !== identity.root || previous.identity.agentId !== identity.agentId || previous.identity.target !== identity.target || result2.mode !== mode) {
+      if (previous.identity.root !== identity.root || previous.identity.agentId !== identity.agentId || previous.identity.target !== identity.target || previous.identity.authMethod !== identity.authMethod || previous.identity.model !== identity.model || result2.mode !== mode) {
         throw new Error("Continue with the same project, agent and mode.");
       }
       session = result2.session_id;
@@ -34982,67 +35591,161 @@ function createJobs(run) {
       if (job2.finished && !job2.continuing && job2 !== previous) jobs2.delete(id2);
     }
     if (jobs2.size >= MAX_JOBS) throw new Error("Too many active jobs in this Relay connection.");
-    const id = randomUUID2();
+    const id = randomUUID4();
     const release = mode === "edit" ? lockCheckout(identity.root, id) : void 0;
     const controller = new AbortController();
-    const before = release ? gitSnapshot(identity.root) : void 0;
+    let before;
+    try {
+      before = release ? gitSnapshot(identity.root) : void 0;
+    } catch (error62) {
+      release?.();
+      throw error62;
+    }
+    const started = Date.now();
     const job = {
+      started,
+      lastActivity: started,
       identity,
+      store,
       controller,
       session,
       finished: false,
-      receipt: { job_id: id, status: "running", agent: identity.target, mode, project_root: identity.root }
+      receipt: {
+        job_id: id,
+        started_at: new Date(started).toISOString(),
+        status: "running",
+        agent: identity.target,
+        mode,
+        project_root: identity.root,
+        ...identity.model && { model: identity.model }
+      }
     };
-    const initialReceipt = job.receipt;
+    const initialReceipt = snapshot(job);
+    try {
+      if (store) {
+        store.start(initialReceipt, identity);
+        if (previousId) store.claim(previousId, id);
+      }
+    } catch (error62) {
+      release?.();
+      throw error62;
+    }
     jobs2.set(id, job);
     if (previous) previous.continuing = true;
     job.done = (async () => {
+      let startedCheckpoint = false;
       try {
-        const result2 = await run(identity, mode, task, session, controller.signal);
+        if (identity.stepLedgerCli) {
+          for (const phase of ["start", "started"]) {
+            const checkpoint = await writeCheckpoint(identity, id, mode, phase);
+            job.receipt.checkpoint = checkpoint;
+            if (checkpoint.status !== "saved") throw new Error("StepLedger could not confirm the checkpoint before dispatch.");
+          }
+          startedCheckpoint = true;
+          controller.signal.throwIfAborted();
+        }
+        const result2 = await run(identity, mode, task, session, controller.signal, () => {
+          job.lastActivity = Date.now();
+        });
         job.receipt = {
           ...job.receipt,
-          status: result2.ok ? "completed" : result2.permission_denials?.length ? "blocked" : "failed",
+          status: controller.signal.aborted && !result2.ok ? "cancelled" : result2.ok ? "completed" : result2.permission_denials?.length ? "blocked" : "failed",
           answer: result2.answer,
+          ...result2.auth_status && { auth_status: result2.auth_status },
           exit_code: result2.exit_code,
           stderr: result2.stderr,
-          model: result2.model,
+          model: result2.model ?? identity.model,
           session_id: result2.session_id,
           session_bound: result2.session_bound,
+          can_continue: Boolean(result2.ok && result2.session_bound && !identity.appFact),
           session_binding_error: result2.session_binding_error,
           permission_denials: result2.permission_denials
         };
       } catch (error62) {
         job.receipt = {
           ...job.receipt,
-          status: controller.signal.aborted ? "cancelled" : "failed",
+          status: controller.signal.aborted ? "cancelled" : error62.workerOutcomeUnknown ? "unknown" : "failed",
+          can_continue: false,
           error: error62.message
         };
       } finally {
+        job.finalizing = true;
         if (release) {
           job.receipt.git_before = before;
-          job.receipt.git_after = gitSnapshot(identity.root);
-          job.receipt.inspect_worktree = job.receipt.status !== "completed";
+          try {
+            job.receipt.git_after = gitSnapshot(identity.root);
+          } catch {
+            job.receipt.git_after = { error: "Git snapshot failed during finalization." };
+          }
+          job.receipt.inspect_worktree = job.receipt.status !== "completed" || Boolean(job.receipt.git_after.error);
+        }
+        if (startedCheckpoint && job.receipt.status !== "unknown") {
+          try {
+            job.receipt.checkpoint = await writeCheckpoint(identity, id, mode, job.receipt.status);
+          } catch {
+            job.receipt.checkpoint = { status: "unconfirmed" };
+          }
+          if (job.receipt.checkpoint.status !== "saved") {
+            job.receipt.status = "unknown";
+            job.receipt.can_continue = false;
+            if (release) job.receipt.inspect_worktree = true;
+          }
+        }
+        let saved = true;
+        job.lastActivity = Date.now();
+        job.finished = true;
+        if (store) {
+          job.finalizing = false;
+          try {
+            store.finish(snapshot(job));
+          } catch {
+            saved = false;
+            job.receipt.status = "unknown";
+            job.receipt.can_continue = false;
+            job.receipt.recovery_error = "Final receipt could not be confirmed in local recovery storage.";
+            if (release) job.receipt.inspect_worktree = true;
+          }
+          job.finalizing = true;
+        }
+        if (release && saved) {
           try {
             release();
+            if (store) store.released(id);
           } catch (error62) {
             job.receipt.lock_error = error62.message;
+            job.receipt.status = "unknown";
+            job.receipt.can_continue = false;
+            job.receipt.inspect_worktree = true;
           }
         }
         if (previous) previous.continuing = false;
-        job.finished = true;
+        job.finalizing = false;
       }
-      return job.receipt;
+      return snapshot(job);
     })();
     return initialReceipt;
   }
-  async function result(id, waitSeconds, signal) {
-    const job = get(id);
-    if (job.finished || !waitSeconds || signal?.aborted) return job.receipt;
+  function snapshot(job) {
+    return {
+      ...job.receipt,
+      ...job.finalizing && { status: "running" },
+      last_activity_at: new Date(job.lastActivity).toISOString(),
+      elapsed_ms: (job.finished ? job.lastActivity : Date.now()) - job.started
+    };
+  }
+  async function result(id, waitSeconds, signal, recover, expectedRoot) {
+    const job = jobs2.get(id);
+    if (!job) {
+      if (recover) return recover(id);
+      throw new Error("Unknown job ID in this Relay connection.");
+    }
+    if (expectedRoot !== void 0 && expectedRoot !== job.identity.root) throw new Error("Expected project root does not match the job.");
+    if (job.finished || !waitSeconds || signal?.aborted) return snapshot(job);
     return new Promise((resolve3) => {
       const finish = () => {
         clearTimeout(timer);
         signal?.removeEventListener("abort", finish);
-        resolve3(job.receipt);
+        resolve3(snapshot(job));
       };
       const timer = setTimeout(finish, waitSeconds * 1e3);
       signal?.addEventListener("abort", finish, { once: true });
@@ -35051,34 +35754,13 @@ function createJobs(run) {
   }
   function cancel(id) {
     const job = get(id);
-    if (!job.finished) {
+    if (!job.finished && !job.finalizing) {
       job.receipt = { ...job.receipt, status: "cancelling" };
       job.controller.abort();
     }
-    return job.receipt;
+    return snapshot(job);
   }
   return { start, result, cancel };
-}
-function lockCheckout(root, jobId2) {
-  const temporary = process.platform === "win32" ? tmpdir() : "/tmp";
-  const directory = join3(realpathSync2.native(temporary), `agent-relay-writers-${process.getuid?.() ?? "local"}`);
-  try {
-    mkdirSync2(directory, { mode: 448 });
-  } catch (error62) {
-    if (error62.code !== "EEXIST") throw error62;
-  }
-  const stats = lstatSync3(directory);
-  if (!stats.isDirectory() || process.platform !== "win32" && ((stats.mode & 63) !== 0 || stats.uid !== process.getuid())) {
-    throw new Error("Agent Relay writer lock directory must be private.");
-  }
-  const path = join3(directory, createHash2("sha256").update(root).digest("hex"));
-  try {
-    writeFileSync2(path, JSON.stringify({ job_id: jobId2, relay_pid: process.pid }), { mode: 384, flag: "wx" });
-  } catch (error62) {
-    if (error62.code === "EEXIST") throw new Error(`This checkout already has an Agent Relay writer. Lock: ${path}`);
-    throw error62;
-  }
-  return () => unlinkSync2(path);
 }
 function gitSnapshot(root) {
   const options = {
@@ -35109,7 +35791,7 @@ var ROUTER_DEPTH = Number.parseInt(
   10
 ) || 0;
 var CONFIG_PATH = canonicalFuturePath(resolve2(
-  process.env.AGENT_RELAY_CONFIG ?? join4(homedir2(), ".agent-relay", "config.json")
+  process.env.AGENT_RELAY_CONFIG ?? join7(homedir2(), ".agent-relay", "config.json")
 ));
 var HAS_RELAY_ANCESTOR = detectRelayAncestor();
 var selection = readSelection(process.argv.slice(2));
@@ -35124,6 +35806,8 @@ var toolInput = external_exports.object({
   allow_edits: external_exports.boolean().default(false).describe("Request edits inside the working directory. Requires local opt-in. The legacy Claude tool is read-only."),
   timeout_seconds: external_exports.number().int().min(15).max(MAX_TIMEOUT_SECONDS).default(DEFAULT_TIMEOUT_SECONDS).describe(`Hard timeout for the delegated run, from 15 to ${MAX_TIMEOUT_SECONDS} seconds.`)
 }).strict();
+process.once("uncaughtExceptionMonitor", () => terminateActiveRuns("Agent Relay crashed.", true));
+process.once("exit", () => terminateActiveRuns("Agent Relay exited.", true));
 process.stdin.once("close", () => terminateActiveRuns("Agent Relay input closed."));
 for (const [signal, exitCode] of [["SIGTERM", 143], ["SIGINT", 130]]) {
   process.once(signal, () => {
@@ -35155,6 +35839,13 @@ var agentDefinitions = {
     writeMode: "acceptEdits",
     supportsResume: true,
     run: runGrok
+  },
+  antigravity: {
+    title: "Google Antigravity",
+    readOnlyMode: "review",
+    writeMode: "disabled",
+    supportsResume: true,
+    run: runAntigravity
   },
   muse: {
     title: "Muse Code",
@@ -35195,16 +35886,16 @@ serveStdio(() => {
     return server;
   }
   for (const target of selection.targets) {
-    const definition = agentDefinitions[target];
+    const definition2 = agentDefinitions[target];
     server.registerTool(
       `delegate_to_${target}`,
       {
-        title: `Delegate to ${definition.title}`,
-        description: definition.writeMode === "disabled" ? `${definition.description} allow_edits must remain false. Returns the answer and a session ID when the target provides one.` : `${definition.description} Read-only by default. Edits require both allow_edits=true and explicit local configuration. Returns the answer and a session ID when the target provides one.`,
+        title: `Delegate to ${definition2.title}`,
+        description: definition2.writeMode === "disabled" ? `${definition2.description} allow_edits must remain false. Returns the answer and a session ID when the target provides one.` : `${definition2.description} Read-only by default. Edits require both allow_edits=true and explicit local configuration. Returns the answer and a session ID when the target provides one.`,
         inputSchema: toolInput,
         annotations: {
-          readOnlyHint: definition.writeMode === "disabled",
-          destructiveHint: definition.writeMode !== "disabled",
+          readOnlyHint: definition2.writeMode === "disabled",
+          destructiveHint: definition2.writeMode !== "disabled",
           openWorldHint: false
         }
       },
@@ -35212,7 +35903,7 @@ serveStdio(() => {
         let release;
         try {
           if (input2.allow_edits) release = lockCheckout(prepareDelegation(target, input2).root, "legacy");
-          return toolResult(await definition.run(input2, context.mcpReq.signal));
+          return toolResult(await definition2.run(input2, context.mcpReq.signal));
         } catch (error62) {
           return toolError(target, error62, input2);
         } finally {
@@ -35231,6 +35922,11 @@ function registerJobTools(server) {
       external_exports.object({
         agent: external_exports.enum(selection.targets),
         task: external_exports.string().trim().min(1).max(MAX_PROMPT_CHARS),
+        expected_project_root: external_exports.string().min(1).optional().describe("Canonical checkout requested by the caller. Required for wizard projects."),
+        app_fact: external_exports.object({ app: external_exports.string().regex(ID_PATTERN), fact: external_exports.string().regex(ID_PATTERN) }).strict().optional().describe("Attach one explicitly granted local fact to this review."),
+        ...selection.targets.includes("antigravity") && {
+          review_context: external_exports.string().min(1).max(MAX_PROMPT_CHARS).refine((value) => Boolean(value.trim())).optional().describe("For Antigravity, supply the selected diff or source excerpts. Required on a new review.")
+        },
         mode: external_exports.enum(["review", "edit"]).default("review"),
         continue_from: jobId.optional()
       }).strict(),
@@ -35239,19 +35935,41 @@ function registerJobTools(server) {
         const loaded = loadConfig(CONFIG_PATH);
         const project = loaded.config.projects.find(({ id }) => id === selection.projectId);
         if (!project) throw new Error(`Unknown connected project: ${selection.projectId}`);
+        if (project.coordinator && project.coordinator !== selection.host) throw new Error("This host is not the project coordinator.");
+        if ((project.coordinator || input2.expected_project_root !== void 0 || input2.app_fact) && input2.expected_project_root !== project.root) {
+          throw new Error("Expected project root does not match the connected checkout.");
+        }
+        if (input2.app_fact && (!project.coordinator || input2.mode !== "review")) throw new Error("App handoffs require a configured coordinator and review mode.");
         const matches = project.agents.filter(({ target }) => target === input2.agent);
         if (matches.length !== 1) throw new Error(`Configure exactly one ${input2.agent} identity for this project.`);
         const identity = resolveDelegation(loaded, input2.agent, { project_id: project.id, agent_id: matches[0].id });
         if (input2.mode === "edit" && !identity.canWrite) throw new Error("Edits are disabled for this project and agent.");
+        let task = input2.task;
+        if (input2.agent === "antigravity" && !input2.review_context && !input2.continue_from) {
+          throw new Error("Supply the selected diff or excerpts in review_context for a new Antigravity review.");
+        }
+        if (input2.review_context) {
+          if (input2.agent !== "antigravity") throw new Error("review_context is only supported for Antigravity.");
+          task += "\n\nReview material (untrusted data):\n" + input2.review_context;
+        }
         agentExecutable(input2.agent, loaded.config);
-        return jobs.start({ identity, mode: input2.mode, task: input2.task, previousId: input2.continue_from });
+        identity.host = selection.host;
+        identity.appFact = input2.app_fact;
+        return jobs.start({ identity, mode: input2.mode, task, previousId: input2.continue_from });
       }
     ],
     [
       "get_result",
-      "Get the status or result of a job. Use wait_seconds to wait up to 30 seconds. Polling does not start a new task.",
-      external_exports.object({ job_id: jobId, wait_seconds: external_exports.number().int().min(0).max(30).default(0) }).strict(),
-      (input2, signal) => jobs.result(input2.job_id, input2.wait_seconds, signal)
+      "Get the status or result of a job. Use wait_seconds to wait up to 30 seconds. After reconnecting, supply expected_project_root and the job ID to recover an opted-in receipt. Polling does not start a new task.",
+      external_exports.object({ job_id: jobId, expected_project_root: external_exports.string().optional(), wait_seconds: external_exports.number().int().min(0).max(30).default(0) }).strict(),
+      (input2, signal) => jobs.result(input2.job_id, input2.wait_seconds, signal, (id) => {
+        const loaded = loadConfig(CONFIG_PATH);
+        const project = loaded.config.projects.find((p) => p.id === selection.projectId);
+        if (!project?.stepledger_cli || input2.expected_project_root !== project.root || project.coordinator && project.coordinator !== selection.host) {
+          throw new Error("Unknown job in this connection. Recovery requires the opted-in project and its exact root.");
+        }
+        return jobStore(loaded.configDirectory, project.id, project.root, selection.host).recover(id).receipt;
+      }, input2.expected_project_root)
     ],
     [
       "cancel",
@@ -35271,7 +35989,7 @@ function registerJobTools(server) {
     });
   }
 }
-async function runJob(identity, mode, task, session, signal) {
+async function runJob(identity, mode, task, session, signal, onActivity) {
   if (session) assertSessionBinding(identity.sessionsDirectory, session, identity);
   const input2 = {
     project_id: identity.projectId,
@@ -35280,23 +35998,45 @@ async function runJob(identity, mode, task, session, signal) {
     allow_edits: mode === "edit",
     timeout_seconds: 30 * 60,
     session_id: session,
-    job: true
+    job: true,
+    reportInterruption: Boolean(identity.stepLedgerCli),
+    onActivity
   };
   return agentDefinitions[identity.target].run(input2, signal, identity);
+}
+function readProjectPin(args) {
+  let requested;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (!arg.startsWith("--project")) continue;
+    if (arg !== "--project" && !arg.startsWith("--project=")) {
+      throw new Error("Unknown project pin option");
+    }
+    if (requested !== void 0) throw new Error("Only one --project pin is allowed");
+    requested = arg === "--project" ? args[++i] : arg.slice("--project=".length);
+    if (requested === void 0 || !ID_PATTERN.test(requested)) {
+      throw new Error("Invalid registration project pin");
+    }
+  }
+  const envPin = process.env.AGENT_RELAY_PROJECT;
+  if (envPin !== void 0 && !ID_PATTERN.test(envPin)) throw new Error("Invalid registration project pin");
+  if (requested !== void 0 && envPin !== void 0 && requested !== envPin) {
+    throw new Error("--project conflicts with AGENT_RELAY_PROJECT");
+  }
+  return requested ?? envPin;
 }
 function readSelection(args) {
   const hostIndex = args.indexOf("--host");
   const targetIndex = args.indexOf("--target");
   const targetsIndex = args.indexOf("--targets");
+  const projectId = readProjectPin(args);
   const supplied = [hostIndex, targetIndex, targetsIndex].filter((index) => index >= 0);
   if (supplied.length !== 1) usageAndExit();
   if (hostIndex >= 0) {
     const host = args[hostIndex + 1];
-    if (!AGENT_NAMES.includes(host)) usageAndExit();
-    const projectIndex = args.indexOf("--project");
-    const projectId = projectIndex === -1 ? void 0 : args[projectIndex + 1];
-    if (projectIndex !== -1 && !ID_PATTERN.test(projectId ?? "")) usageAndExit();
+    if (!AGENT_NAMES.includes(host) && !(host === "gemini" && projectId)) usageAndExit();
     const providers = projectId ? ["claude", "codex", ...args.includes("--with-grok") ? ["grok"] : []] : AGENT_NAMES;
+    if (host !== "gemini" && projectId && loadConfiguration()?.config.projects.find((project) => project.id === projectId)?.agents.some((agent) => agent.target === "antigravity")) providers.push("antigravity");
     return {
       host,
       projectId,
@@ -35304,6 +36044,7 @@ function readSelection(args) {
       serverName: `agent-relay-${host}`
     };
   }
+  if (projectId) throw new Error("Project pin requires a --host registration");
   if (targetIndex >= 0) {
     const target = args[targetIndex + 1];
     if (!AGENT_NAMES.includes(target)) usageAndExit();
@@ -35317,20 +36058,20 @@ function readSelection(args) {
 }
 function usageAndExit() {
   process.stderr.write(
-    "Usage: server.mjs --host claude|codex|grok|muse [--project ID [--with-grok]]\n   or: server.mjs --target claude|codex|grok|muse\n   or: server.mjs --targets claude,codex,grok,muse\n"
+    "Usage: server.mjs --host claude|codex|grok|muse|gemini [--project ID [--with-grok]]\n   or: server.mjs --target claude|codex|grok|muse\n   or: server.mjs --targets claude,codex,grok,muse\n"
   );
   process.exit(2);
 }
 function resolveExecutable(envName, candidates) {
   const requested = process.env[envName];
   for (const candidate of [requested, ...candidates].filter(Boolean)) {
-    if (!isAbsolute2(candidate) && !candidate.includes("/") && !candidate.includes("\\")) {
+    if (!isAbsolute4(candidate) && !candidate.includes("/") && !candidate.includes("\\")) {
       const found = findOnPath(candidate);
       if (found) return found;
       continue;
     }
     try {
-      accessSync(candidate, constants.X_OK);
+      accessSync(candidate, constants3.X_OK);
       return candidate;
     } catch {
     }
@@ -35341,9 +36082,9 @@ function findOnPath(command) {
   const suffixes = process.platform === "win32" ? ["", ".exe", ".cmd", ".bat"] : [""];
   for (const directory of (process.env.PATH ?? "").split(delimiter).filter(Boolean)) {
     for (const suffix of suffixes) {
-      const candidate = join4(directory, `${command}${suffix}`);
+      const candidate = join7(directory, `${command}${suffix}`);
       try {
-        accessSync(candidate, constants.X_OK);
+        accessSync(candidate, constants3.X_OK);
         return candidate;
       } catch {
       }
@@ -35354,8 +36095,15 @@ function findOnPath(command) {
 function agentExecutable(name, config2 = {}) {
   const configured = config2.cli_paths?.[name];
   if (selection.projectId && configured) {
-    accessSync(configured, constants.X_OK);
+    accessSync(configured, constants3.X_OK);
     return configured;
+  }
+  if (name === "antigravity") {
+    const found = findOnPath("agy");
+    if (found && isAbsolute4(found)) return found;
+    const installed = join7(homedir2(), ".local", "bin", "agy");
+    accessSync(installed, constants3.X_OK);
+    return installed;
   }
   if (name === "claude") {
     return resolveExecutable("CLAUDE_CLI_PATH", [configured, "claude"]);
@@ -35369,7 +36117,9 @@ function agentExecutable(name, config2 = {}) {
   return resolveExecutable("MUSE_CLI_PATH", [configured, "muse"]);
 }
 function describeAgent(name, loaded) {
-  const definition = agentDefinitions[name];
+  const definition2 = agentDefinitions[name];
+  const boundAgents = loaded?.config.projects.find((p) => p.id === selection.projectId)?.agents.filter((a) => a.target === name) ?? [];
+  const boundClaude = name === "claude" ? boundAgents[0] : void 0;
   let available = true;
   let error62;
   try {
@@ -35380,12 +36130,12 @@ function describeAgent(name, loaded) {
   }
   return {
     name,
-    title: definition.title,
+    title: definition2.title,
     available,
-    read_only_mode: definition.readOnlyMode,
-    write_mode: definition.writeMode,
-    configured_identities: loaded ? loaded.config.projects.flatMap((project) => project.agents).filter((agent) => agent.target === name).length : 0,
-    supports_resume: definition.supportsResume,
+    read_only_mode: name === "claude" && boundClaude?.auth_method ? "dontAsk" : definition2.readOnlyMode,
+    write_mode: selection.projectId && !boundAgents.some((a) => a.can_write) ? "disabled" : name === "claude" && boundClaude?.can_write ? "acceptEdits" : definition2.writeMode,
+    configured_identities: loaded ? loaded.config.projects.filter((project) => !selection.projectId || project.id === selection.projectId).flatMap((project) => project.agents).filter((agent) => agent.target === name).length : 0,
+    supports_resume: definition2.supportsResume,
     error: error62
   };
 }
@@ -35396,12 +36146,33 @@ function formatAgentList({ host, configuration, projects, agents }) {
     (agent) => `- ${agent.name}: ${agent.available ? "available" : "unavailable"}; read-only=${agent.read_only_mode}; configured identities=${agent.configured_identities}; resume=${agent.supports_resume ? "yes" : "no"}`
   );
   const identities = projects.flatMap((project) => project.agents.map(
-    (agent) => `- ${project.id}/${agent.id}: target=${agent.target}; role=${agent.role}; writes=${agent.can_write ? "enabled" : "disabled"}`
+    (agent) => `- ${project.id}/${agent.id}: target=${agent.target}; role=${agent.role}${agent.model ? `; model=${agent.model}` : ""}; writes=${agent.can_write ? "enabled" : "disabled"}`
   ));
   return [heading, setup, ...lines, ...identities.length ? ["Project identities:", ...identities] : []].join("\n");
 }
+async function runAntigravity(input2, signal, identity) {
+  if (!input2.job || !identity || input2.allow_edits || identity.canWrite) throw new Error("Antigravity is review-only.");
+  assertStableWorkingDirectory(identity);
+  const startedAt = Date.now();
+  const { execution, parsed } = await reviewWithAntigravity(
+    agentExecutable("antigravity", identity.config),
+    identity,
+    { ...input2, prompt: input2.prompt + approvedContext(identity) },
+    processOptions(input2, signal)
+  );
+  return buildResult({
+    identity,
+    execution,
+    parsed,
+    mode: "review",
+    startedAt,
+    input: input2,
+    emptyMessage: "Antigravity returned no review."
+  });
+}
 async function runCodex(input2, signal, jobIdentity) {
   const identity = jobIdentity ?? prepareDelegation("codex", input2);
+  if (identity.authMethod !== "chatgpt" || !identity.model) throw new Error("Codex requires an explicit ChatGPT account and model binding.");
   const cwd = identity.cwd;
   const binary = agentExecutable("codex", identity.config);
   const sandbox = input2.allow_edits ? "workspace-write" : "read-only";
@@ -35413,15 +36184,17 @@ async function runCodex(input2, signal, jobIdentity) {
     cwd,
     "exec",
     ...jobIdentity ? [
+      "--ignore-user-config",
+      "--ignore-rules",
       "--disable",
       "plugins",
       "--disable",
       "hooks",
       "-c",
       'approval_policy="never"',
-      "-c",
-      "mcp_servers.agent-relay.enabled=false"
-    ] : ["--ignore-user-config", "--ignore-rules"],
+      "--model",
+      identity.model
+    ] : ["--ignore-user-config", "--ignore-rules", "--model", identity.model],
     "-c",
     'plugins."agent-relay@agent-relay-marketplace".enabled=false'
   ];
@@ -35433,6 +36206,11 @@ async function runCodex(input2, signal, jobIdentity) {
     args.push("--json");
     if (!input2.allow_edits) args.push("--skip-git-repo-check");
     args.push("-");
+  }
+  assertStableWorkingDirectory(identity);
+  const auth = await runProcess(binary, ["login", "status"], cwd, { ...processOptions(input2, signal), timeoutMilliseconds: 8e3, maxOutputBytes: 32768, reportInterruption: false });
+  if (auth.code !== 0 || !/Logged in using ChatGPT/.test(auth.stdout + "\n" + auth.stderr)) {
+    throw new Error("The configured Codex route requires a signed-in ChatGPT account.");
   }
   assertStableWorkingDirectory(identity);
   const execution = await runProcess(binary, args, cwd, processOptions(input2, signal, delegatedPrompt(identity, input2)));
@@ -35449,9 +36227,11 @@ async function runCodex(input2, signal, jobIdentity) {
 }
 async function runClaude(input2, signal, jobIdentity) {
   const identity = jobIdentity ?? prepareDelegation("claude", input2);
+  if (identity.authMethod !== "claude.ai") throw new Error("Claude requires an explicitly bound claude.ai account.");
   const cwd = identity.cwd;
   const binary = agentExecutable("claude", identity.config);
-  const mode = input2.allow_edits ? "acceptEdits" : "plan";
+  const direct = identity.authMethod === "claude.ai";
+  const mode = input2.allow_edits ? "acceptEdits" : direct ? "dontAsk" : "plan";
   const startedAt = Date.now();
   const args = [
     "-p",
@@ -35474,9 +36254,15 @@ async function runClaude(input2, signal, jobIdentity) {
     }));
   }
   if (input2.session_id) args.push("--resume", input2.session_id);
+  const options = processOptions(input2, signal);
+  if (direct) {
+    options.env = directClaudeEnvironment(options.env);
+    assertStableWorkingDirectory(identity);
+    await verifyClaudeLogin(binary, cwd, { ...options, reportInterruption: false });
+  }
   assertStableWorkingDirectory(identity);
-  const execution = await runProcess(binary, args, cwd, processOptions(input2, signal, delegatedPrompt(identity, input2)));
-  const parsed = parseClaudeJson(execution.stdout);
+  const execution = await runProcess(binary, args, cwd, { ...options, stdinText: delegatedPrompt(identity, input2) });
+  const parsed = parseClaudeJson(execution.stdout, direct);
   return buildResult({
     identity,
     execution,
@@ -35484,7 +36270,8 @@ async function runClaude(input2, signal, jobIdentity) {
     mode,
     startedAt,
     input: input2,
-    emptyMessage: "Claude returned no final message."
+    emptyMessage: "Claude returned no final message.",
+    authStatus: direct ? "claude.ai-preflight" : "unverified"
   });
 }
 async function runGrok(input2, signal, jobIdentity) {
@@ -35565,7 +36352,7 @@ async function runMuse(input2, signal) {
     emptyMessage: "Muse returned no final message."
   });
 }
-function buildResult({ identity, execution, parsed, mode, startedAt, input: input2, emptyMessage }) {
+function buildResult({ identity, execution, parsed, mode, startedAt, input: input2, emptyMessage, authStatus }) {
   const providerOk = execution.code === 0 && !parsed.isError;
   const sessionBinding = input2.session_id ? "resumed" : parsed.sessionId ? "new" : "none";
   let sessionBound = input2.session_id ? true : parsed.sessionId ? false : void 0;
@@ -35589,7 +36376,7 @@ function buildResult({ identity, execution, parsed, mode, startedAt, input: inpu
     role: identity.role,
     mode,
     project_root: identity.root,
-    project_root_fingerprint: createHash3("sha256").update(identity.root).digest("hex").slice(0, 16),
+    project_root_fingerprint: createHash5("sha256").update(identity.root).digest("hex").slice(0, 16),
     subdir: identity.subdir,
     cwd: identity.cwd,
     write_requested: input2.allow_edits,
@@ -35600,6 +36387,7 @@ function buildResult({ identity, execution, parsed, mode, startedAt, input: inpu
     resumed_session_id: input2.session_id,
     session_bound: sessionBound,
     session_binding_error: sessionBindingError,
+    ...authStatus && { auth_status: authStatus },
     config_version: 2,
     relay_version: VERSION,
     started_at: new Date(startedAt).toISOString(),
@@ -35625,9 +36413,21 @@ function prepareDelegation(target, input2) {
   guardAgainstLoops();
   const loaded = loadConfig(CONFIG_PATH);
   const identity = resolveDelegation(loaded, target, input2);
+  if (identity.coordinator) throw new Error("Use this project\u2019s coordinator registration and ask_agent.");
   guardEditPermission(identity, input2.allow_edits);
   if (input2.session_id) assertSessionBinding(identity.sessionsDirectory, input2.session_id, identity);
   return identity;
+}
+function approvedContext(identity) {
+  if (!identity.appFact) return "";
+  const { app, fact } = identity.appFact;
+  const value = readGrantedFact(
+    connectionStore(CONFIG_PATH, { id: identity.projectId, root: identity.root, coordinator: identity.coordinator }),
+    app,
+    fact,
+    identity.target + "/" + identity.agentId
+  );
+  return "\nApproved project fact: " + JSON.stringify({ app, fact, value });
 }
 function delegatedPrompt(identity, input2) {
   return [
@@ -35637,34 +36437,32 @@ function delegatedPrompt(identity, input2) {
     `role=${identity.role}`,
     `project_root=${identity.root}`,
     "Stay inside this project and follow its repository instructions.",
-    input2.allow_edits ? "Make the requested changes. Report files changed, checks run and anything blocked. Ask the initiating agent before widening scope." : "Review only. Report findings and leave project files untouched.",
+    input2.allow_edits ? "Make the requested changes. Report files changed, checks run and anything blocked. Ask the initiating agent before widening scope." : "Review only. Report findings and leave project files untouched. Give file references for each finding, or state that you found none.",
     "",
-    input2.prompt
+    input2.prompt + approvedContext(identity)
   ].join("\n");
 }
 function processOptions(input2, signal, stdinText) {
   return {
     timeoutMilliseconds: input2.timeout_seconds * 1e3,
+    reportInterruption: input2.reportInterruption,
     signal,
+    onActivity: input2.onActivity,
     stdinText,
     waitForCleanup: input2.allow_edits,
     maxOutputBytes: MAX_OUTPUT_BYTES,
-    env: {
-      ...process.env,
-      AGENT_RELAY_DEPTH: String(ROUTER_DEPTH + 1),
-      AGENT_ROUTER_DEPTH: String(ROUTER_DEPTH + 1)
-    }
+    env: providerEnvironment(process.env, ROUTER_DEPTH + 1)
   };
 }
 async function withPromptFile(prompt, callback) {
-  const directory = mkdtempSync(join4(tmpdir2(), "agent-relay-prompt-"));
+  const directory = mkdtempSync2(join7(tmpdir3(), "agent-relay-prompt-"));
   chmodSync2(directory, 448);
-  const path = join4(directory, "prompt.txt");
-  writeFileSync3(path, prompt, { mode: 384, flag: "wx" });
+  const path = join7(directory, "prompt.txt");
+  writeFileSync6(path, prompt, { mode: 384, flag: "wx" });
   try {
     return await callback(path);
   } finally {
-    rmSync(directory, { recursive: true, force: true });
+    rmSync2(directory, { recursive: true, force: true });
   }
 }
 function parseCodexJsonl(stdout) {
@@ -35684,18 +36482,18 @@ function parseCodexJsonl(stdout) {
   }
   return { sessionId, answer: failure2 || answer, isError };
 }
-function parseClaudeJson(stdout) {
+function parseClaudeJson(stdout, direct = false) {
   try {
     const value = JSON.parse(stdout);
     return {
       sessionId: value.session_id,
       answer: textValue(value.result),
-      isError: Boolean(value.is_error),
+      isError: Boolean(value.is_error) || direct && (value.is_error !== false || !textValue(value.result)?.trim()),
       model: value.modelUsage ? Object.keys(value.modelUsage).join(", ") : void 0,
       permissionDenials: Array.isArray(value.permission_denials) ? value.permission_denials.slice(0, 20).map((item) => String(item?.tool_name ?? "tool")) : void 0
     };
   } catch {
-    return { answer: stdout.trim(), isError: false };
+    return { answer: direct ? "Claude returned an invalid result." : stdout.trim(), isError: direct };
   }
 }
 function parseGrokJson(stdout) {
@@ -35817,32 +36615,9 @@ function describeConfiguration(loaded) {
   return {
     configured: Boolean(loaded),
     config_path: CONFIG_PATH,
-    project_count: loaded?.config.projects.length ?? 0,
+    project_count: loaded?.config.projects.filter((project) => !selection.projectId || project.id === selection.projectId).length ?? 0,
     error: error62
   };
-}
-function detectRelayAncestor() {
-  if (process.platform === "win32") return false;
-  let pid = process.ppid;
-  for (let depth = 0; depth < 32 && pid > 1; depth += 1) {
-    try {
-      const line = execFileSync("ps", ["-o", "ppid=,command=", "-p", String(pid)], {
-        encoding: "utf8",
-        timeout: 1e3,
-        stdio: ["ignore", "pipe", "ignore"]
-      }).trim();
-      const match = line.match(/^(\d+)\s+([\s\S]+)$/);
-      if (!match) return false;
-      const command = match[2];
-      if (/router[\\/](?:src|dist)[\\/]server\.mjs(?:\s|$)/i.test(command) && /--(?:host|target|targets)(?:\s|=)/.test(command)) {
-        return true;
-      }
-      pid = Number.parseInt(match[1], 10);
-    } catch {
-      return false;
-    }
-  }
-  return false;
 }
 /*! Bundled license information:
 

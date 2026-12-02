@@ -7,7 +7,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "build": "esbuild src/server.mjs --bundle --platform=node --format=esm --target=node20 --outfile=dist/server.mjs",
+    "build": "esbuild src/server.mjs src/relay.mjs --bundle --platform=node --format=esm --target=node20 --preserve-symlinks --out-extension:.js=.mjs --outdir=dist",
     "check": "node --check src/server.mjs",
     "smoke": "node tests/smoke-test.mjs",
     "safety": "node tests/safety-test.mjs",
@@ -16,7 +16,7 @@
     "hardening-test": "node tests/hardening-test.mjs",
     "config-test": "node tests/configure-test.mjs",
     "dist-test": "node tests/dist-test.mjs",
-    "test": "npm run check && npm run build && npm run smoke && npm run safety && npm run process-test && npm run session-store-test && npm run hardening-test && npm run config-test && npm run dist-test",
+    "test": "npm run check && npm run build && npm run smoke && npm run safety && npm run process-test && node tests/fatal-process-regression-test.mjs && node tests/shutdown-and-delivery-test.mjs && node tests/finalization-test.mjs && node tests/provider-env-test.mjs && node tests/provider-binding-test.mjs && node tests/provider-route-test.mjs && npm run session-store-test && npm run hardening-test && npm run config-test && node tests/jobs-test.mjs && node tests/stepledger-test.mjs && node tests/recovery-test.mjs && node tests/connections-test.mjs && node tests/fatal-cleanup-test.mjs && node tests/registration-pin-test.mjs && npm run dist-test",
     "live-test": "node tests/live-claude-test.mjs --run"
   },
   "dependencies": {

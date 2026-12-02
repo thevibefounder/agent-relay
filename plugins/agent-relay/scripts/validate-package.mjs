@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 
 const pluginRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const repositoryRoot = resolve(pluginRoot, "../..");
-const required = ["plugin.json", "mcp.json", "router/dist/server.mjs", "skills/setup/SKILL.md", "skills/agent-relay-orchestrator/SKILL.md"];
+const required = ["plugin.json", "mcp.json", "router/dist/server.mjs", "router/dist/relay.mjs", "skills/setup/SKILL.md", "skills/agent-relay-orchestrator/SKILL.md"];
 const failures = [];
 
 for (const path of required) {
@@ -65,22 +65,24 @@ function verifyBundle() {
     return;
   }
   const temporary = mkdtempSync(join(tmpdir(), "agent-relay-bundle-"));
-  const rebuilt = join(temporary, "server.mjs");
+
   try {
     const result = spawnSync(executable, [
-      "src/server.mjs",
+      "src/server.mjs", "src/relay.mjs",
       "--bundle",
       "--platform=node",
       "--format=esm",
       "--target=node20",
-      `--outfile=${rebuilt}`
+      "--preserve-symlinks",
+      "--out-extension:.js=.mjs",
+      `--outdir=${temporary}`
     ], { cwd: routerRoot, encoding: "utf8" });
     if (result.status !== 0) {
       failures.push(`Router bundle rebuild failed: ${(result.stderr || result.stdout).trim()}`);
       return;
     }
-    if (!readFileSync(rebuilt).equals(readFileSync(join(routerRoot, "dist/server.mjs")))) {
-      failures.push("router/dist/server.mjs does not match a clean rebuild from source");
+    for (const name of ["server.mjs", "relay.mjs"]) {
+      if (!readFileSync(join(temporary, name)).equals(readFileSync(join(routerRoot, "dist", name)))) failures.push("Stale bundle: " + name);
     }
   } finally {
     rmSync(temporary, { recursive: true, force: true });

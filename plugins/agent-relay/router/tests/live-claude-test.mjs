@@ -34,8 +34,8 @@ const git = args => execFileSync("git", ["--no-optional-locks", "-c", "core.fsmo
 git(["init", "-q"]); git(["add", "README.md", "AGENTS.md", ".claude/settings.json", "hook-probe.cjs"]);
 git(["-c", "user.name=Agent Relay Test", "-c", "user.email=relay-test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "Disposable proof fixture"]);
 writeFileSync(policy, JSON.stringify({ version: 2, cli_paths: { claude: binary }, projects: [
-  { id: "proof", root: project, agents: [{ id: "claude-reviewer", target: "claude", role: "reviewer", can_write: false }] },
-  { id: "other", root: other, agents: [{ id: "claude-reviewer", target: "claude", role: "reviewer", can_write: false }] }
+  { id: "proof", root: project, agents: [{ id: "claude-reviewer", target: "claude", role: "reviewer", auth_method: "claude.ai", can_write: false }] },
+  { id: "other", root: other, agents: [{ id: "claude-reviewer", target: "claude", role: "reviewer", auth_method: "claude.ai", can_write: false }] }
 ] }), { mode: 0o600 });
 const report = { started_at: new Date().toISOString(), transport: "stdio", host: "codex", real_provider: "claude", tmux_used: false, grok_used: false, results: [] };
 const client = new Client({ name: "relay-standalone-live-proof", version: "0.2.1" });

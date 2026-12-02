@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { fixtureCli } from "./fixture-cli.mjs";
 import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -21,16 +22,17 @@ const config = join(temporary, "policy", "config.json");
 mkdirSync(join(temporary, "policy"), { mode: 0o700 });
 writeConfig(config, [project]);
 const fake = fileURLToPath(new URL("./fake-cli.mjs", import.meta.url));
+function provider(agent, sessionId) {
+  return fixtureCli(temporary, fake, { agent, sessionId });
+}
 const authorizedEnvironment = {
   ...cleanEnvironment(process.env),
   HOME: fakeHome,
   AGENT_RELAY_CONFIG: config,
-  CLAUDE_CLI_PATH: fake,
-  CODEX_CLI_PATH: fake,
-  GROK_CLI_PATH: fake,
-  MUSE_CLI_PATH: fake,
-  AGENT_RELAY_FAKE_MODE: "echo",
-  AGENT_RELAY_FAKE_AGENT: "claude"
+  CLAUDE_CLI_PATH: provider("claude"),
+  CODEX_CLI_PATH: provider("codex"),
+  GROK_CLI_PATH: provider("grok"),
+  MUSE_CLI_PATH: provider("muse")
 };
 
 await expectError(
@@ -86,7 +88,7 @@ const crossProject = realpathSync.native(crossProjectPath);
 const multiConfig = join(temporary, "multi-policy", "config.json");
 mkdirSync(join(temporary, "multi-policy"), { mode: 0o700 });
 writeConfig(multiConfig, [project, crossProject]);
-const multiEnvironment = { ...authorizedEnvironment, AGENT_RELAY_CONFIG: multiConfig, AGENT_RELAY_FAKE_SESSION_ID: "bound-session" };
+const multiEnvironment = { ...authorizedEnvironment, AGENT_RELAY_CONFIG: multiConfig, CLAUDE_CLI_PATH: provider("claude", "bound-session") };
 const first = await call(multiEnvironment, args("claude-project"));
 assert.equal(first.isError, false, JSON.stringify(first.content));
 assert.equal(first.structuredContent?.project_id, "project");
@@ -119,8 +121,7 @@ writeConfig(writableConfig, [project], "codex");
 const writable = await call({
   ...authorizedEnvironment,
   AGENT_RELAY_CONFIG: writableConfig,
-  AGENT_RELAY_FAKE_AGENT: "codex",
-  AGENT_RELAY_FAKE_SESSION_ID: "writable-session"
+  CODEX_CLI_PATH: provider("codex", "writable-session")
 }, { ...args("codex-project"), allow_edits: true }, "codex");
 assert.equal(writable.isError, false, JSON.stringify(writable.content));
 assert.equal(writable.structuredContent?.mode, "workspace-write");
@@ -135,8 +136,7 @@ writeFileSync(join(failedBindingDirectory, "sessions"), "not a directory\n", { m
 const failedBinding = await call({
   ...authorizedEnvironment,
   AGENT_RELAY_CONFIG: failedBindingConfig,
-  AGENT_RELAY_FAKE_AGENT: "claude",
-  AGENT_RELAY_FAKE_SESSION_ID: "unbound-session"
+  CLAUDE_CLI_PATH: provider("claude", "unbound-session")
 }, args("claude-project"));
 assert.equal(failedBinding.isError, true);
 assert.equal(failedBinding.structuredContent?.answer, "ok");
@@ -201,8 +201,8 @@ function writeConfig(path, roots, writableTarget) {
       id,
       root,
       agents: [
-        { id: `claude-${id}`, target: "claude", role: "reviewer", can_write: false },
-        { id: `codex-${id}`, target: "codex", role: "implementer", can_write: writableTarget === "codex" },
+        { id: `claude-${id}`, target: "claude", role: "reviewer", can_write: false, auth_method: "claude.ai" },
+        { id: `codex-${id}`, target: "codex", role: "implementer", can_write: writableTarget === "codex", auth_method: "chatgpt", model: "gpt-6.2-astra" },
         { id: `grok-${id}`, target: "grok", role: "manager", can_write: false },
         { id: `muse-${id}`, target: "muse", role: "designer", can_write: false }
       ]

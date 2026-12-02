@@ -1,6 +1,6 @@
 ---
 name: connect-app
-description: Connect, reconnect or create an app project for a Grok manager using Agent Relay project and agent identities. Use for explicit project requests such as "connect to the Pixels project"; not for opening an application or connecting an account.
+description: Connect, reconnect or create an app project for a Grok manager using Agent Relay project and agent identities. Use for explicit project requests such as "connect to the sample project"; not for opening an application or connecting an account.
 ---
 
 # Connect an app project
@@ -21,7 +21,7 @@ For an existing app, discover without changing tracked files or switching branch
 
 Call `list_available_agents`. Match the canonical folder to one configured `project_id`, then select its actual target identities. Configure only requested targets: Claude for review, and Codex if delegation to a separate Codex CLI is needed. Grok is the caller; it does not need a Relay Grok target identity merely to coordinate other agents.
 
-If configuration is missing, read the packaged Relay setup skill at `plugins/agent-relay/skills/setup/SKILL.md` from the repository root. Present the concrete setup: folder, project ID, target identities, effective permissions, host connection and any manager creation. Proceed within existing authorization and ask only for uncovered actions. Keep all identities read-only initially; Claude is permanently read-only. Preserve unrelated projects, identities and host settings when editing policy. Never silently replace a policy or reuse a legacy bridge connection with Relay's different schema.
+If configuration is missing, read the packaged Relay setup skill at `plugins/agent-relay/skills/setup/SKILL.md` from the repository root. Present the concrete setup: folder, project ID, target identities, effective permissions, host connection and any manager creation. Proceed within existing authorization and ask only for uncovered actions. Keep identities read-only initially. The legacy Claude tool is read-only; project-bound Claude jobs can edit only when the project permits it and the user requests it. Preserve unrelated projects, identities and host settings when editing policy. Never silently replace a policy or reuse a legacy bridge connection with Relay's different schema.
 
 Reuse a dedicated manager when present. Create one only when the setup authorization covers it and the actual host provides that capability. Otherwise use the existing manager or explain the manual step. Bot creation is not a Relay feature.
 
@@ -33,4 +33,4 @@ First verify computer access, the exact project mapping and target availability 
 
 Report the folder, Relay project/target identities, manager reused or created, effective permissions, checks performed and remaining blockers. A saved workflow is not a connected bot; discovered executables are not proof of valid login. Keep setup files in their actual environment and provider session records private.
 
-Read existing task state on reconnect. Start unrelated work without a `session_id`; continue a provider conversation only with its returned, bound ID and a new prompt. Relay calls finish or fail within 15–55 seconds: there is no task polling, DONE-file protocol, tmux requirement or automatic background continuation. Do not substitute the legacy bridge's task IDs or switch transports silently.
+Read existing task state on reconnect. For project-bound `ask_agent` jobs, poll `get_result` with the returned job ID, and use `continue_from` only for an eligible bound follow-up. Preserve unknown outcomes and do not resend them. The legacy synchronous interface uses its own returned provider session ID for continuation. Do not substitute the legacy bridge's task IDs or switch transports silently.

@@ -1,5 +1,7 @@
 # Connect Claude and Codex with one command
 
+This guide installs the pinned v0.3.0 release. For the current checkout, follow [Install from this checkout](../README.md#install-from-this-checkout).
+
 On a Mac, open Terminal (Command-Space, type Terminal, press Return) and paste:
 
 ```sh

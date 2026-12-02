@@ -1,6 +1,6 @@
 ---
 name: agent-relay-orchestrator
-description: Coordinate local software work through Agent Relay when the user asks to delegate, bridge, consult, or review work with Claude, Codex, Grok, or Muse.
+description: Coordinate local software work through Agent Relay when the user asks to delegate, bridge, consult, or review work with Claude, Codex, Gemini through Antigravity, Grok, or Muse.
 ---
 
 # Agent Relay orchestration
@@ -10,11 +10,21 @@ Use Agent Relay to delegate work between installed CLIs. The initiating chat own
 ## Project-bound workflow
 
 If the server exposes `ask_agent`, give it the target CLI and a complete task.
+Pass `expected_project_root` from the checkout the user asked about and confirm the registration matches it. A project with a configured coordinator requires this field. Attach an `app_fact` only when the task needs a specific decision with an existing grant for the selected worker. Start a fresh job for each such handoff. A denied fact leaves that part of the review unresolved. Continue independent work and collect outstanding decisions for the user. Follow up when evidence or scope changes. Record the returned auth status, model and any permission denials.
 Use review mode by default and edit mode only for requested edits in a project
 configured to allow them. Poll `get_result` with its job ID until it finishes.
 Review the receipt and inspect the worktree after an interrupted edit. Use
 `continue_from` for a follow-up to the same agent and mode. The initiating
 session owns the overall task and decides who goes next.
+
+For “have Gemini review this diff,” check the project's Antigravity identity,
+collect the requested diff from the connected project, and pass it as
+`review_context` with `agent: "antigravity"`, `mode: "review"` and a specific
+question in `task`. Include only the user-selected material. For file reviews,
+supply the selected source excerpts. If the diff is empty, report that before
+launching the review. Split material over 100,000 characters into labeled
+chunks and use `continue_from` when they belong to one review. A follow-up
+may omit `review_context`. Report the model and any coverage gaps.
 
 ## Legacy workflow
 
