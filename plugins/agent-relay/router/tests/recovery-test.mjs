@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -159,6 +160,25 @@ console.log(JSON.stringify({schema_version:1, project:process.argv[3], created:t
   }
   assert.equal(records(log).length, 3);
   console.log("PASS origin closed, independent clients recover identical receipt with no new dispatch");
+
+  // An old provider binding must fail before a durable continuation claim,
+  // checkpoint or provider launch, leaving the parent receipt unchanged.
+  const sessionFile = join(policy, "sessions", createHash("sha256").update(saved.session_id).digest("hex") + ".json");
+  const bindingBytes = readFileSync(sessionFile);
+  const legacy = JSON.parse(bindingBytes); legacy.version = 1; delete legacy.auth_method; delete legacy.model;
+  writeFileSync(sessionFile, JSON.stringify(legacy));
+  const storeDir = join(policy, readdirSync(policy).find(name => name.startsWith("jobs-")));
+  const entriesBefore = readdirSync(storeDir).sort();
+  const ledgerBefore = realLedger ? JSON.stringify(ledgerCommand("history", "--run", completed)) : JSON.stringify(records(ledgerLog));
+  const oldDenied = await rpc(third, "ask_agent", ask("do not dispatch", completed));
+  assert.equal(oldDenied.isError, true);
+  assert.match(JSON.stringify(oldDenied.content), /Legacy session binding.*start a fresh session/i);
+  assert.deepEqual(readdirSync(storeDir).sort(), entriesBefore);
+  assert.equal(realLedger ? JSON.stringify(ledgerCommand("history", "--run", completed)) : JSON.stringify(records(ledgerLog)), ledgerBefore);
+  assert.equal(records(log).length, 3);
+  assert.deepEqual(await result(third, completed), saved);
+  writeFileSync(sessionFile, bindingBytes);
+  console.log("PASS legacy continuation rejected before claim, checkpoint or dispatch");
 
   const clients = [second, third];
   const outcomes = await Promise.all(clients.map(client => rpc(client, "ask_agent", ask("continue once", completed))));

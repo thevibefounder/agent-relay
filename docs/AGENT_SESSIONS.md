@@ -48,3 +48,7 @@
 ## 2026-12-02 — Codex — Public release metadata and notices
 
 - Added the original licenses for dependencies embedded in the bundled server and identified the source candidate as v0.4.0 while preserving the published v0.3.0 installer. The local source and bundled test suites and package validation passed.
+
+## 2026-12-02 — Codex — Provider session binding
+
+- Bound new provider-session records to the configured login route and model, held old unbound records for fresh sessions, and checked compatibility before allocating a continuation.

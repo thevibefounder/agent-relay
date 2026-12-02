@@ -5,6 +5,7 @@ import { dirname } from "node:path";
 import { jobStore } from "./job-store.mjs";
 import { writeCheckpoint } from "./stepledger.mjs";
 import { lockCheckout } from "./writer-lock.mjs";
+import { assertSessionBinding } from "./session-store.mjs";
 export { lockCheckout } from "./writer-lock.mjs";
 
 const MAX_JOBS = 64;
@@ -40,6 +41,9 @@ export function createJobs(run) {
         throw new Error("Continue with the same project, agent and mode.");
       }
       session = result.session_id;
+      // Reject obsolete or mismatched provider sessions before recording a
+      // continuation claim, acquiring a writer lock, or checkpointing.
+      assertSessionBinding(identity.sessionsDirectory, session, identity);
       if ([...jobs.values()].some((job) => !job.finished && job.session === session &&
           job.identity.target === identity.target)) {
         throw new Error("This agent session already has a follow-up in progress.");

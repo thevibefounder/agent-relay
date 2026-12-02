@@ -120,7 +120,7 @@ Keep that backup in private persistent storage before relying on it beyond the c
 
 Run `diff -u "$relay_backup_dir/config.json" "$relay_policy"` locally and verify the only changes are those fields on the intended identities. Check the selected CLIs' login status locally without sharing credentials, then reconnect the project registration and check the project, identity and model in `list_available_agents`. Run a bounded read-only check with the intended provider and verify the resulting account and model before enabling edits. If validation or the check fails, keep the hosts paused and restore with `cp -p "$relay_backup_dir/config.json" "$relay_policy"`.
 
-Relay checks the account and model bindings when continuing a project-bound job. Older bare provider-session IDs may record neither binding. Before reusing one, inspect the original receipt. If either the account or the model has changed or is unknown, start a fresh session. Do not replay an uncertain job during migration.
+New session bindings record the configured login route and model where known; legacy bindings that do not contain them cannot be continued. Inspect the original receipt and start a fresh session when appropriate. These fields do not identify the signed-in person. Do not replay an uncertain job during migration.
 
 Omit `--allow-edits` for a review-only project. Add the bundled server to each
 CLI using its absolute path. The last argument selects the configured project.
