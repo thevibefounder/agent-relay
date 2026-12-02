@@ -56,3 +56,7 @@
 ## 2026-12-02 — Codex — Public compatibility guidance
 
 - Clarified direct-account requirements for older registrations, Claude model limits, and the two bundled distribution files.
+
+## 2026-12-03 — Codex — v0.4.1 source release
+
+- Corrected the MIT copyright holder to TheVibeFounder Ventures LLC and updated the source edition and receipt version to 0.4.1.

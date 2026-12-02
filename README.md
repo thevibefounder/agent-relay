@@ -43,7 +43,7 @@ guide is needed.
 
 ## Install from this checkout
 
-The installer above downloads the pinned workshop release. This checkout is a v0.4.0 source candidate; no v0.4.0 release download is implied. Use the bundled commands below for the features in this checkout. Keep the checkout at a stable path and use a distinct registration name and policy when testing alongside the workshop.
+The installer above downloads the pinned workshop release. This checkout contains the v0.4.1 source edition. Use the bundled commands below for the features in this checkout. Keep the checkout at a stable path and use a distinct registration name and policy when testing alongside the workshop.
 
 From this checkout, run the project setup wizard with Node.js 20 or newer.
 
