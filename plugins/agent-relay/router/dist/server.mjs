@@ -278,7 +278,7 @@ async function verifyClaudeLogin(binary, cwd, options) {
 }
 
 // src/server.mjs
-import { createHash as createHash5 } from "node:crypto";
+import { createHash as createHash6 } from "node:crypto";
 import { accessSync, chmodSync as chmodSync2, constants as constants3, mkdtempSync as mkdtempSync2, rmSync as rmSync2, writeFileSync as writeFileSync6 } from "node:fs";
 import { homedir as homedir2, tmpdir as tmpdir3 } from "node:os";
 import { delimiter, isAbsolute as isAbsolute4, join as join7, resolve as resolve2 } from "node:path";
@@ -25055,9 +25055,9 @@ var Protocol = class {
           const sendCodec = this._resolveOutboundCodec(r.method);
           this._assertOutboundRequestInEra(sendCodec, r.method);
           if (isStandardSchema(schemaOrOptions)) return sendRequest(r, schemaOrOptions, maybeOptions);
-          const validate2 = codecResultValidator(sendCodec, r.method);
-          if (validate2 === void 0) throw new TypeError(`'${r.method}' is not a spec method; pass a result schema as the second argument to ctx.mcpReq.send().`);
-          return sendRequest(r, validate2, schemaOrOptions);
+          const validate3 = codecResultValidator(sendCodec, r.method);
+          if (validate3 === void 0) throw new TypeError(`'${r.method}' is not a spec method; pass a result schema as the second argument to ctx.mcpReq.send().`);
+          return sendRequest(r, validate3, schemaOrOptions);
         }),
         notify: sendNotification
       },
@@ -25153,9 +25153,9 @@ var Protocol = class {
       return this._requestWithSchemaViaCodec(codec2, request, schemaOrOptions, maybeOptions);
     }
     this._assertOutboundRequestInEra(codec2, request.method);
-    const validate2 = codecResultValidator(codec2, request.method);
-    if (validate2 === void 0) throw new TypeError(`'${request.method}' is not a spec method; pass a result schema as the second argument to request().`);
-    return this._requestWithSchemaViaCodec(codec2, request, validate2, schemaOrOptions);
+    const validate3 = codecResultValidator(codec2, request.method);
+    if (validate3 === void 0) throw new TypeError(`'${request.method}' is not a spec method; pass a result schema as the second argument to request().`);
+    return this._requestWithSchemaViaCodec(codec2, request, validate3, schemaOrOptions);
   }
   /**
   * The wire codec for this instance's negotiated era — the phase-2 truth:
@@ -28192,28 +28192,28 @@ var require_compile = /* @__PURE__ */ __commonJSMin(((exports) => {
       const validateCode = gen.toString();
       sourceCode = `${gen.scopeRefs(names_1.default.scope)}return ${validateCode}`;
       if (this.opts.code.process) sourceCode = this.opts.code.process(sourceCode, sch);
-      const validate2 = new Function(`${names_1.default.self}`, `${names_1.default.scope}`, sourceCode)(this, this.scope.get());
-      this.scope.value(validateName, { ref: validate2 });
-      validate2.errors = null;
-      validate2.schema = sch.schema;
-      validate2.schemaEnv = sch;
-      if (sch.$async) validate2.$async = true;
-      if (this.opts.code.source === true) validate2.source = {
+      const validate3 = new Function(`${names_1.default.self}`, `${names_1.default.scope}`, sourceCode)(this, this.scope.get());
+      this.scope.value(validateName, { ref: validate3 });
+      validate3.errors = null;
+      validate3.schema = sch.schema;
+      validate3.schemaEnv = sch;
+      if (sch.$async) validate3.$async = true;
+      if (this.opts.code.source === true) validate3.source = {
         validateName,
         validateCode,
         scopeValues: gen._values
       };
       if (this.opts.unevaluated) {
         const { props, items } = schemaCxt;
-        validate2.evaluated = {
+        validate3.evaluated = {
           props: props instanceof codegen_1.Name ? void 0 : props,
           items: items instanceof codegen_1.Name ? void 0 : items,
           dynamicProps: props instanceof codegen_1.Name,
           dynamicItems: items instanceof codegen_1.Name
         };
-        if (validate2.source) validate2.source.evaluated = (0, codegen_1.stringify)(validate2.evaluated);
+        if (validate3.source) validate3.source.evaluated = (0, codegen_1.stringify)(validate3.evaluated);
       }
-      sch.validate = validate2;
+      sch.validate = validate3;
       return sch;
     } catch (e) {
       delete sch.validate;
@@ -31209,8 +31209,8 @@ var require_dynamicAnchor = /* @__PURE__ */ __commonJSMin(((exports) => {
     const { gen, it } = cxt;
     it.schemaEnv.root.dynamicAnchors[anchor2] = true;
     const v = (0, codegen_1._)`${names_1.default.dynamicAnchors}${(0, codegen_1.getProperty)(anchor2)}`;
-    const validate2 = it.errSchemaPath === "#" ? it.validateName : _getValidate(cxt);
-    gen.if((0, codegen_1._)`!${v}`, () => gen.assign(v, validate2));
+    const validate3 = it.errSchemaPath === "#" ? it.validateName : _getValidate(cxt);
+    gen.if((0, codegen_1._)`!${v}`, () => gen.assign(v, validate3));
   }
   exports.dynamicAnchor = dynamicAnchor;
   function _getValidate(cxt) {
@@ -31257,11 +31257,11 @@ var require_dynamicRef = /* @__PURE__ */ __commonJSMin(((exports) => {
         gen.if(v, _callRef(v, valid), _callRef(it.validateName, valid));
       } else _callRef(it.validateName, valid)();
     }
-    function _callRef(validate2, valid) {
+    function _callRef(validate3, valid) {
       return valid ? () => gen.block(() => {
-        (0, ref_1.callRef)(cxt, validate2);
+        (0, ref_1.callRef)(cxt, validate3);
         gen.let(valid, true);
-      }) : () => (0, ref_1.callRef)(cxt, validate2);
+      }) : () => (0, ref_1.callRef)(cxt, validate3);
     }
   }
   exports.dynamicRef = dynamicRef;
@@ -32302,9 +32302,9 @@ var require__2020 = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 var require_formats = /* @__PURE__ */ __commonJSMin(((exports) => {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.formatNames = exports.fastFormats = exports.fullFormats = void 0;
-  function fmtDef(validate2, compare) {
+  function fmtDef(validate3, compare) {
     return {
-      validate: validate2,
+      validate: validate3,
       compare
     };
   }
@@ -35097,8 +35097,8 @@ function compareBinding(stored, sessionId, identity) {
   }
 }
 function sessionPath(directory, sessionId) {
-  const digest = createHash("sha256").update(sessionId, "utf8").digest("hex");
-  return join2(directory, `${digest}.json`);
+  const digest2 = createHash("sha256").update(sessionId, "utf8").digest("hex");
+  return join2(directory, `${digest2}.json`);
 }
 function validateSessionId(sessionId) {
   if (typeof sessionId !== "string" || !SESSION_ID_PATTERN.test(sessionId)) {
@@ -35354,7 +35354,7 @@ function jobStore(configDirectory, projectId, root, host) {
   }
   function read(id, suffix) {
     checkDirectory();
-    const fd = openSync2(file2(id, suffix), constants2.O_RDONLY | (constants2.O_NOFOLLOW || 0));
+    const fd = openSync2(file2(id, suffix), constants2.O_RDONLY | (constants2.O_NONBLOCK || 0) | (constants2.O_NOFOLLOW || 0));
     try {
       const stat = fstatSync2(fd);
       checkPrivate(stat);
@@ -35417,8 +35417,8 @@ function jobStore(configDirectory, projectId, root, host) {
           } };
         }
       }
-      const { writer_claim_pending, ...visible } = receipt;
-      return { binding: start.binding, receipt: visible };
+      const { writer_claim_pending, inputEvidence, ...visible } = receipt;
+      return { binding: start.binding, receipt: visible, tracking: start.tracking, evidence: inputEvidence };
     } catch (error62) {
       if (error62.code !== "ENOENT") throw error62;
       return { binding: start.binding, receipt: { ...start.receipt, status: "unknown", can_continue: false } };
@@ -35426,19 +35426,21 @@ function jobStore(configDirectory, projectId, root, host) {
   }
   return {
     recover,
-    start(receipt, identity) {
+    start(receipt, identity, tracking) {
       const binding = {
         agentId: identity.agentId,
         target: identity.target,
         root,
+        ephemeral: Boolean(identity.ephemeral),
+        coordinator: identity.coordinator,
         model: identity.model,
         authMethod: identity.authMethod,
         appFact: Boolean(identity.appFact)
       };
-      publish(receipt.job_id, "start", { binding, receipt });
+      publish(receipt.job_id, "start", { binding, receipt, tracking });
     },
-    finish(receipt) {
-      publish(receipt.job_id, "result", { ...receipt, ...receipt.mode === "edit" && { writer_claim_pending: true } });
+    finish(receipt, inputEvidence) {
+      publish(receipt.job_id, "result", { ...receipt, inputEvidence, ...receipt.mode === "edit" && { writer_claim_pending: true } });
     },
     released(id) {
       publish(id, "released", { job_id: id });
@@ -35457,8 +35459,181 @@ function jobStore(configDirectory, projectId, root, host) {
   };
 }
 
-// src/jobs.mjs
+// src/input-freshness.mjs
 import { spawnSync as spawnSync2 } from "node:child_process";
+import { createHash as createHash4, createHmac, randomBytes } from "node:crypto";
+import { lstatSync as lstatSync5 } from "node:fs";
+var sign = (key, value) => createHmac("sha256", Buffer.from(key, "hex")).update(value).digest("hex");
+var sensitive = /^(?:\.|id_|.*(?:credential|secret|password|token|private[_-]?key)|.*\.(?:key|pem|p12|pfx|jks|kdbx)$)/i;
+var digest = (value) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+var plain = (value) => typeof value === "string" && value.isWellFormed() && value.trim() !== "" && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value);
+function validateInputs(entries) {
+  validate2(entries, true);
+}
+function validate2(entries, exact = false) {
+  if (!Array.isArray(entries) || !entries.length || entries.length > 16) throw new Error("Declare 1 to 16 inputs.");
+  const seen = /* @__PURE__ */ new Set();
+  for (const [i, entry] of entries.entries()) {
+    const shaped = entry !== null && typeof entry === "object" && !Array.isArray(entry) && (!exact || Object.keys(entry).sort().join() === "label,path");
+    const { path, label: label2 } = shaped ? entry : {};
+    if (!shaped || !plain(path) || Buffer.byteLength(path) > 256 || /\\/.test(path) || path.split("/").some((part) => !part || part === "." || part === ".." || sensitive.test(part)) || seen.has(path) || !plain(label2) || [...label2].length > 80) {
+      throw new Error("Invalid review input " + (i + 1) + ".");
+    }
+    seen.add(path);
+  }
+}
+var reader = String.raw`
+import os, sys, json, hashlib, stat
+from contextlib import ExitStack
+
+root, dev, ino, paths = json.load(sys.stdin)
+remaining = 4 * 1024 * 1024
+seen = set()
+flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+def key(s):
+    return s.st_dev, s.st_ino
+def meta(s):
+    return key(s), s.st_size, s.st_mtime_ns, s.st_ctime_ns, s.st_nlink
+def require(condition):
+    if not condition:
+        raise ValueError()
+def sample(path):
+    global remaining
+    with ExitStack() as stack:
+        def opened(name, mode, parent=None):
+            fd = os.open(name, flags | mode, dir_fd=parent)
+            stack.callback(os.close, fd)
+            return fd
+        directory = opened(root, os.O_DIRECTORY)
+        require(key(os.fstat(directory)) == (int(dev), int(ino)))
+        chain = [(None, root, directory)]
+        parts = path.split("/")
+        for i, name in enumerate(parts):
+            last = i == len(parts) - 1
+            info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            require(stat.S_ISREG(info.st_mode) if last else stat.S_ISDIR(info.st_mode))
+            child = opened(name, 0 if last else os.O_DIRECTORY, directory)
+            require(key(info) == key(os.fstat(child)))
+            chain.append((directory, name, child))
+            directory = child
+        before = os.fstat(child)
+        require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1 and key(before) not in seen)
+        seen.add(key(before))
+        size = before.st_size
+        require(0 <= size <= min(1024 * 1024, remaining))
+        h = hashlib.sha256()
+        while size:
+            block = os.read(child, min(65536, size))
+            require(len(block) > 0)
+            size -= len(block)
+            remaining -= len(block)
+            h.update(block)
+        require(meta(os.fstat(child)) == meta(before))
+        for parent, name, fd in chain:
+            current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            require(key(current) == key(os.fstat(fd)))
+        require(meta(current) == meta(before))
+        return h.hexdigest()
+
+results = []
+for path in paths:
+    try:
+        results.append(dict(ok=True, sha256=sample(path)))
+    except (ValueError, OSError):
+        results.append(dict(ok=False))
+print(json.dumps(results))
+`;
+function sample(root, entries, key) {
+  const missing = entries.map(() => null);
+  if (!entries.length) return missing;
+  if (process.platform === "win32") return missing;
+  try {
+    const stat = lstatSync5(root, { bigint: true });
+    if (!stat.isDirectory()) return missing;
+    const result = spawnSync2("/usr/bin/python3", ["-I", "-S", "-c", reader], {
+      cwd: "/",
+      env: {},
+      encoding: "utf8",
+      timeout: 5e3,
+      killSignal: "SIGKILL",
+      maxBuffer: 8192,
+      input: JSON.stringify([root, String(stat.dev), String(stat.ino), entries.map((e) => e.path)])
+    });
+    if (result.error || result.status !== 0) return missing;
+    const rows = JSON.parse(result.stdout);
+    if (!Array.isArray(rows) || rows.length !== entries.length) return missing;
+    return rows.map((r) => r?.ok === true && digest(r.sha256) ? sign(key, r.sha256) : null);
+  } catch {
+    return missing;
+  }
+}
+var singleRead = /^\/bin\/(?:zsh|bash) -lc '\/bin\/cat (")?(\/[A-Za-z0-9._/-]+)\1'$/;
+function observeRead(reads, root, event) {
+  const item = event?.item;
+  if (event?.type !== "item.completed" || item?.type !== "command_execution" || item.status !== "completed" || item.exit_code !== 0 || typeof item.command !== "string") return;
+  const match = singleRead.exec(item.command);
+  if (!match || match[0] !== item.command || !match[2].startsWith(root + "/")) return;
+  const path = match[2].slice(root.length + 1);
+  if (!path || Buffer.byteLength(path) > 256 || path.split("/").some((part) => !part || part.startsWith("-") || sensitive.test(part))) return;
+  if (!reads.has(path) && reads.size >= 16) return;
+  const output2 = item.aggregated_output;
+  const valid = typeof output2 === "string" && output2.isWellFormed() && !/[\0\uFFFD]/.test(output2) && Buffer.byteLength(output2) <= 1024 * 1024;
+  const hash2 = valid ? createHash4("sha256").update(output2).digest("hex") : null;
+  reads.set(path, reads.has(path) && reads.get(path) !== hash2 ? null : hash2);
+}
+function beginTracking(root, inputs = []) {
+  const key = randomBytes(32).toString("hex");
+  if (inputs.length) validateInputs(inputs);
+  const hashes = sample(root, inputs, key);
+  if (hashes.includes(null)) throw new Error("One or more declared inputs are unavailable.");
+  return { key, declared: inputs.map(({ path, label: label2 }, i) => ({ path, label: label2, before: hashes[i] })) };
+}
+function finishTracking(receipt, tracking, reads = /* @__PURE__ */ new Map()) {
+  const { key, declared } = tracking;
+  const files = new Map(declared.map((entry) => [entry.path, { ...entry, source: "declared" }]));
+  for (const [path, hash2] of reads) {
+    if (!files.has(path) && files.size >= 16) continue;
+    const file2 = files.get(path) ?? { path, label: "file review" };
+    file2.source = file2.before ? "both" : "observed";
+    file2.observed = hash2 && sign(key, hash2);
+    files.set(path, file2);
+  }
+  const list = [...files.values()];
+  const hashes = sample(receipt.project_root, list, key);
+  const entries = [];
+  for (const [i, file2] of list.entries()) {
+    const { path, label: label2, source, observed, before } = file2;
+    const end = hashes[i];
+    if (!end && !before) continue;
+    const uncertain = !end || before !== void 0 && before !== end || observed !== void 0 && observed !== end;
+    entries.push({ path, label: label2, source, end, uncertain });
+  }
+  return { entries, tag: sign(key, JSON.stringify([receipt.job_id, receipt.project_root, entries])) };
+}
+function withFreshness(receipt, tracking, evidence) {
+  if (receipt.status !== "completed") return receipt;
+  const report = (status, entries = []) => ({ ...receipt, freshness: { status, coverage: "partial", entries } });
+  if (!tracking && !evidence) return report("untracked");
+  try {
+    const { entries, tag } = evidence;
+    const { key } = tracking;
+    if (!digest(key) || !Array.isArray(entries) || tag !== sign(key, JSON.stringify([receipt.job_id, receipt.project_root, entries]))) return report("uncertain");
+    if (!entries.length) return report("untracked");
+    validate2(entries);
+    const current = sample(receipt.project_root, entries, key);
+    const files = entries.map(({ path, label: label2, source, end, uncertain }, i) => {
+      const now = uncertain || !digest(end) ? "uncertain" : !current[i] ? "unavailable" : current[i] === end ? "unchanged" : "changed";
+      return { path, label: label2, source, now, ...now !== "unchanged" && { next_check: "Re-review '" + label2 + "' (" + path + ")" } };
+    });
+    const status = ["uncertain", "unavailable", "changed", "unchanged"].find((s) => files.some((f) => f.now === s));
+    return report(status, files);
+  } catch {
+    return report("uncertain");
+  }
+}
+
+// src/jobs.mjs
+import { spawnSync as spawnSync3 } from "node:child_process";
 import { randomUUID as randomUUID4 } from "node:crypto";
 import { dirname as dirname4 } from "node:path";
 
@@ -35522,14 +35697,14 @@ async function writeCheckpoint(identity, jobId2, mode, phase) {
 }
 
 // src/writer-lock.mjs
-import { createHash as createHash4 } from "node:crypto";
-import { lstatSync as lstatSync5, mkdirSync as mkdirSync5, readFileSync as readFileSync5, realpathSync as realpathSync4, unlinkSync as unlinkSync4, writeFileSync as writeFileSync5 } from "node:fs";
+import { createHash as createHash5 } from "node:crypto";
+import { lstatSync as lstatSync6, mkdirSync as mkdirSync5, readFileSync as readFileSync5, realpathSync as realpathSync4, unlinkSync as unlinkSync4, writeFileSync as writeFileSync5 } from "node:fs";
 import { tmpdir as tmpdir2 } from "node:os";
 import { join as join6 } from "node:path";
 function lockPath(root) {
   const temporary = process.platform === "win32" ? tmpdir2() : "/tmp";
   const directory = join6(realpathSync4.native(temporary), `agent-relay-writers-${process.getuid?.() ?? "local"}`);
-  return { directory, path: join6(directory, createHash4("sha256").update(root).digest("hex")) };
+  return { directory, path: join6(directory, createHash5("sha256").update(root).digest("hex")) };
 }
 function lockCheckout(root, jobId2) {
   const { directory, path } = lockPath(root);
@@ -35538,7 +35713,7 @@ function lockCheckout(root, jobId2) {
   } catch (error62) {
     if (error62.code !== "EEXIST") throw error62;
   }
-  const stats = lstatSync5(directory);
+  const stats = lstatSync6(directory);
   if (!stats.isDirectory() || process.platform !== "win32" && ((stats.mode & 63) !== 0 || stats.uid !== process.getuid())) {
     throw new Error("Agent Relay writer lock directory must be private.");
   }
@@ -35549,9 +35724,9 @@ function lockCheckout(root, jobId2) {
     if (error62.code === "EEXIST") throw new Error(`This checkout already has an Agent Relay writer. Lock: ${path}`);
     throw error62;
   }
-  const held = lstatSync5(path);
+  const held = lstatSync6(path);
   return () => {
-    const current = lstatSync5(path);
+    const current = lstatSync6(path);
     if (!current.isFile() || current.dev !== held.dev || current.ino !== held.ino || readFileSync5(path, "utf8") !== contents) {
       throw new Error("Writer lock ownership changed; refusing to remove it.");
     }
@@ -35561,15 +35736,19 @@ function lockCheckout(root, jobId2) {
 
 // src/jobs.mjs
 var MAX_JOBS = 64;
-function createJobs(run) {
+var POLICY_DENIED = "Job unavailable under the current project policy.";
+function statusOnly({ job_id, status, started_at, last_activity_at, elapsed_ms }) {
+  return { job_id, status, started_at, last_activity_at, elapsed_ms, can_continue: false };
+}
+function createJobs(run, authorized) {
   const jobs2 = /* @__PURE__ */ new Map();
   function get(id) {
     const job = jobs2.get(id);
     if (!job) throw new Error("Unknown job ID in this Relay connection.");
     return job;
   }
-  function start({ identity, mode, task, previousId }) {
-    const store = identity.stepLedgerCli && jobStore(dirname4(identity.sessionsDirectory), identity.projectId, identity.root, identity.host);
+  function start({ identity, mode, task, previousId, inputs }) {
+    const store = (identity.stepLedgerCli || identity.ephemeral) && jobStore(dirname4(identity.sessionsDirectory), identity.projectId, identity.root, identity.host);
     let session;
     let previous;
     if (previousId) {
@@ -35579,6 +35758,7 @@ function createJobs(run) {
         previous = { receipt: saved.receipt, identity: saved.binding, finished: true };
       }
       if (!previous) throw new Error("Unknown job ID in this Relay connection.");
+      if (previous.identity.ephemeral) throw new Error("Ephemeral reviews cannot be continued. Start a new job.");
       if (previous.store && !store) throw new Error("Job recovery is disabled for this project.");
       if (identity.appFact || previous.identity.appFact) throw new Error("Start a fresh review for an app fact. Fact-bearing sessions cannot be continued.");
       const result2 = previous.receipt;
@@ -35631,7 +35811,8 @@ function createJobs(run) {
     const initialReceipt = snapshot(job);
     try {
       if (store) {
-        store.start(initialReceipt, identity);
+        if (identity.trackInputs) job.tracking = beginTracking(identity.root, inputs);
+        store.start(initialReceipt, identity, job.tracking);
         if (previousId) store.claim(previousId, id);
       }
     } catch (error62) {
@@ -35655,6 +35836,9 @@ function createJobs(run) {
         const result2 = await run(identity, mode, task, session, controller.signal, () => {
           job.lastActivity = Date.now();
         });
+        if (result2.ok && job.tracking && authorized(identity)) {
+          job.evidence = finishTracking(initialReceipt, job.tracking, result2.reads);
+        }
         job.receipt = {
           ...job.receipt,
           status: controller.signal.aborted && !result2.ok ? "cancelled" : result2.ok ? "completed" : result2.permission_denials?.length ? "blocked" : "failed",
@@ -35705,7 +35889,7 @@ function createJobs(run) {
         if (store) {
           job.finalizing = false;
           try {
-            store.finish(snapshot(job));
+            store.finish(snapshot(job), job.evidence);
           } catch {
             saved = false;
             job.receipt.status = "unknown";
@@ -35741,32 +35925,46 @@ function createJobs(run) {
       elapsed_ms: (job.finished ? job.lastActivity : Date.now()) - job.started
     };
   }
+  function deliver(job, expectedRoot) {
+    const receipt = snapshot(job);
+    if (!job.identity.ephemeral) return receipt;
+    if (!authorized(job.identity) || expectedRoot !== void 0 && expectedRoot !== job.identity.root) {
+      throw new Error(POLICY_DENIED);
+    }
+    if (!job.finished || job.finalizing || ["unknown", "cancelled"].includes(receipt.status)) return statusOnly(receipt);
+    const answer = withFreshness(receipt, job.tracking, job.evidence);
+    if (!authorized(job.identity)) throw new Error(POLICY_DENIED);
+    return answer;
+  }
   async function result(id, waitSeconds, signal, recover, expectedRoot) {
     const job = jobs2.get(id);
     if (!job) {
       if (recover) return recover(id);
       throw new Error("Unknown job ID in this Relay connection.");
     }
+    if (job.identity.ephemeral && (!authorized(job.identity) || expectedRoot !== void 0 && expectedRoot !== job.identity.root)) throw new Error(POLICY_DENIED);
     if (expectedRoot !== void 0 && expectedRoot !== job.identity.root) throw new Error("Expected project root does not match the job.");
-    if (job.finished || !waitSeconds || signal?.aborted) return snapshot(job);
-    return new Promise((resolve3) => {
+    if (job.finished || !waitSeconds || signal?.aborted) return deliver(job, expectedRoot);
+    await new Promise((resolve3) => {
       const finish = () => {
         clearTimeout(timer);
         signal?.removeEventListener("abort", finish);
-        resolve3(snapshot(job));
+        resolve3();
       };
       const timer = setTimeout(finish, waitSeconds * 1e3);
       signal?.addEventListener("abort", finish, { once: true });
       job.done.then(finish);
     });
+    return deliver(job, expectedRoot);
   }
   function cancel(id) {
     const job = get(id);
+    if (job.identity.ephemeral && !authorized(job.identity)) throw new Error(POLICY_DENIED);
     if (!job.finished && !job.finalizing) {
       job.receipt = { ...job.receipt, status: "cancelling" };
       job.controller.abort();
     }
-    return snapshot(job);
+    return job.identity.ephemeral ? statusOnly(snapshot(job)) : snapshot(job);
   }
   return { start, result, cancel };
 }
@@ -35778,7 +35976,7 @@ function gitSnapshot(root) {
     maxBuffer: 64 * 1024,
     env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" }
   };
-  const git = (...args) => spawnSync2("git", ["-c", "core.fsmonitor=false", ...args], options);
+  const git = (...args) => spawnSync3("git", ["-c", "core.fsmonitor=false", ...args], options);
   const status = git("status", "--porcelain=v1", "--no-renames", "--untracked-files=all", "--", ".");
   if (status.status !== 0) return { error: "Git status unavailable or exceeds 64 KiB." };
   const diff = git("diff", "--stat", "--no-ext-diff", "--no-textconv", "HEAD", "--", ".");
@@ -35789,7 +35987,7 @@ function gitSnapshot(root) {
 }
 
 // src/server.mjs
-var VERSION = "0.4.1";
+var VERSION = "0.5.0";
 var DEFAULT_TIMEOUT_SECONDS = 50;
 var MAX_TIMEOUT_SECONDS = 55;
 var MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
@@ -35803,7 +36001,7 @@ var CONFIG_PATH = canonicalFuturePath(resolve2(
 ));
 var HAS_RELAY_ANCESTOR = detectRelayAncestor();
 var selection = readSelection(process.argv.slice(2));
-var jobs = createJobs(runJob);
+var jobs = createJobs(runJob, authorizedReview);
 var jobId = external_exports.uuid();
 var toolInput = external_exports.object({
   project_id: external_exports.string().regex(ID_PATTERN).describe("Configured project identity. Agent Relay resolves its root; callers cannot provide an absolute working directory."),
@@ -35936,12 +36134,20 @@ function registerJobTools(server) {
           review_context: external_exports.string().min(1).max(MAX_PROMPT_CHARS).refine((value) => Boolean(value.trim())).optional().describe("For Antigravity, supply the selected diff or source excerpts. Required on a new review.")
         },
         mode: external_exports.enum(["review", "edit"]).default("review"),
+        ephemeral: external_exports.boolean().optional().describe("Fresh Codex reviews are ephemeral by default. Use false for a resumable session."),
+        inputs: external_exports.unknown().optional().describe("Optional local dependencies for a fresh ephemeral Codex review. Supply 1-16 {path, label} pairs relative to the exact expected_project_root. Automatic coverage is partial."),
         continue_from: jobId.optional()
       }).strict(),
       (input2) => {
         guardAgainstLoops();
-        const loaded = loadConfig(CONFIG_PATH);
+        let loaded;
+        try {
+          loaded = loadConfig(CONFIG_PATH);
+        } catch (error62) {
+          throw input2.inputs !== void 0 ? new Error(POLICY_DENIED) : error62;
+        }
         const project = loaded.config.projects.find(({ id }) => id === selection.projectId);
+        if (input2.inputs !== void 0 && (!project || input2.expected_project_root !== project.root || project.coordinator && project.coordinator !== selection.host || project.agents.filter((a) => a.target === "codex").length !== 1)) throw new Error(POLICY_DENIED);
         if (!project) throw new Error(`Unknown connected project: ${selection.projectId}`);
         if (project.coordinator && project.coordinator !== selection.host) throw new Error("This host is not the project coordinator.");
         if ((project.coordinator || input2.expected_project_root !== void 0 || input2.app_fact) && input2.expected_project_root !== project.root) {
@@ -35961,22 +36167,43 @@ function registerJobTools(server) {
           task += "\n\nReview material (untrusted data):\n" + input2.review_context;
         }
         agentExecutable(input2.agent, loaded.config);
+        const fresh = input2.agent === "codex" && input2.mode === "review" && !input2.continue_from;
+        if (input2.ephemeral && !fresh) throw new Error("Ephemeral mode requires a fresh Codex review.");
+        identity.ephemeral = fresh && input2.ephemeral !== false;
+        identity.trackInputs = identity.ephemeral && !input2.app_fact && input2.expected_project_root === identity.root;
+        if (input2.inputs !== void 0) {
+          if (!identity.trackInputs) throw new Error("Inputs require a fresh ephemeral Codex review without app facts.");
+          validateInputs(input2.inputs);
+        }
         identity.host = selection.host;
         identity.appFact = input2.app_fact;
-        return jobs.start({ identity, mode: input2.mode, task, previousId: input2.continue_from });
+        return jobs.start({ identity, mode: input2.mode, task, previousId: input2.continue_from, inputs: input2.inputs });
       }
     ],
     [
       "get_result",
-      "Get the status or result of a job. Use wait_seconds to wait up to 30 seconds. After reconnecting, supply expected_project_root and the job ID to recover an opted-in receipt. Polling does not start a new task.",
+      "Get the status or result of a job. Use wait_seconds to wait up to 30 seconds. After reconnecting, supply expected_project_root and the job ID to recover an ephemeral Codex review or StepLedger receipt. Polling does not start a new task.",
       external_exports.object({ job_id: jobId, expected_project_root: external_exports.string().optional(), wait_seconds: external_exports.number().int().min(0).max(30).default(0) }).strict(),
       (input2, signal) => jobs.result(input2.job_id, input2.wait_seconds, signal, (id) => {
-        const loaded = loadConfig(CONFIG_PATH);
-        const project = loaded.config.projects.find((p) => p.id === selection.projectId);
-        if (!project?.stepledger_cli || input2.expected_project_root !== project.root || project.coordinator && project.coordinator !== selection.host) {
-          throw new Error("Unknown job in this connection. Recovery requires the opted-in project and its exact root.");
+        let loaded, project, saved;
+        try {
+          loaded = loadConfig(CONFIG_PATH);
+          project = loaded.config.projects.find((p) => p.id === selection.projectId);
+          if (!project || input2.expected_project_root !== project.root || project.coordinator && project.coordinator !== selection.host) throw new Error();
+          saved = jobStore(loaded.configDirectory, project.id, project.root, selection.host).recover(id);
+        } catch {
+          throw new Error(POLICY_DENIED);
         }
-        return jobStore(loaded.configDirectory, project.id, project.root, selection.host).recover(id).receipt;
+        if (!saved.binding.ephemeral) {
+          if (!project.stepledger_cli) throw new Error(POLICY_DENIED);
+          return saved.receipt;
+        }
+        const identity = { ...saved.binding, projectId: project.id, host: selection.host };
+        if (!authorizedReview(identity)) throw new Error(POLICY_DENIED);
+        if (["unknown", "cancelled", "cancelling"].includes(saved.receipt.status)) return statusOnly(saved.receipt);
+        const answer = withFreshness(saved.receipt, saved.tracking, saved.evidence);
+        if (!authorizedReview(identity)) throw new Error(POLICY_DENIED);
+        return answer;
       }, input2.expected_project_root)
     ],
     [
@@ -35995,6 +36222,15 @@ function registerJobTools(server) {
         return toolError(input2.agent, error62, input2);
       }
     });
+  }
+}
+function authorizedReview(identity) {
+  try {
+    const project = loadConfig(CONFIG_PATH).config.projects.find((p) => p.id === selection.projectId);
+    const agents = project.agents.filter((a) => a.target === "codex");
+    return identity.projectId === project.id && identity.root === project.root && identity.coordinator === project.coordinator && identity.host === selection.host && (!project.coordinator || project.coordinator === selection.host) && identity.target === "codex" && agents.length === 1 && agents[0].id === identity.agentId && agents[0].model === identity.model && agents[0].auth_method === identity.authMethod;
+  } catch {
+    return false;
   }
 }
 async function runJob(identity, mode, task, session, signal, onActivity) {
@@ -36191,6 +36427,7 @@ async function runCodex(input2, signal, jobIdentity) {
     "--cd",
     cwd,
     "exec",
+    ...identity.ephemeral ? ["--ephemeral"] : [],
     ...jobIdentity ? [
       "--ignore-user-config",
       "--ignore-rules",
@@ -36222,8 +36459,13 @@ async function runCodex(input2, signal, jobIdentity) {
   }
   assertStableWorkingDirectory(identity);
   const execution = await runProcess(binary, args, cwd, processOptions(input2, signal, delegatedPrompt(identity, input2)));
-  const parsed = parseCodexJsonl(execution.stdout);
-  return buildResult({
+  const reads = identity.trackInputs ? /* @__PURE__ */ new Map() : void 0;
+  const parsed = parseCodexJsonl(execution.stdout, reads, identity.root);
+  if (identity.ephemeral) {
+    parsed.sessionId = void 0;
+    execution.stderr = "";
+  }
+  const result = buildResult({
     identity,
     execution,
     parsed,
@@ -36232,6 +36474,7 @@ async function runCodex(input2, signal, jobIdentity) {
     input: input2,
     emptyMessage: "Codex returned no final message."
   });
+  return identity.ephemeral ? { ...result, reads, session_bound: false } : result;
 }
 async function runClaude(input2, signal, jobIdentity) {
   const identity = jobIdentity ?? prepareDelegation("claude", input2);
@@ -36384,7 +36627,7 @@ function buildResult({ identity, execution, parsed, mode, startedAt, input: inpu
     role: identity.role,
     mode,
     project_root: identity.root,
-    project_root_fingerprint: createHash5("sha256").update(identity.root).digest("hex").slice(0, 16),
+    project_root_fingerprint: createHash6("sha256").update(identity.root).digest("hex").slice(0, 16),
     subdir: identity.subdir,
     cwd: identity.cwd,
     write_requested: input2.allow_edits,
@@ -36447,6 +36690,9 @@ function delegatedPrompt(identity, input2) {
     "Stay inside this project and follow its repository instructions.",
     input2.allow_edits ? "Make the requested changes. Report files changed, checks run and anything blocked. Ask the initiating agent before widening scope." : "Review only. Report findings and leave project files untouched. Give file references for each finding, or state that you found none.",
     "",
+    ...identity.trackInputs ? [
+      'For small non-sensitive text files you already need, use one shell command per file: /bin/cat "/absolute/path/to/file" with the real absolute path. Do not read extra files for tracking.'
+    ] : [],
     input2.prompt + approvedContext(identity)
   ].join("\n");
 }
@@ -36473,12 +36719,13 @@ async function withPromptFile(prompt, callback) {
     rmSync2(directory, { recursive: true, force: true });
   }
 }
-function parseCodexJsonl(stdout) {
+function parseCodexJsonl(stdout, reads, root) {
   let sessionId;
   let answer = "";
   let isError = false;
   let failure2 = "";
   for (const event of parseJsonLines(stdout)) {
+    if (reads) observeRead(reads, root, event);
     if (event.type === "thread.started") sessionId = event.thread_id;
     if (event.type === "item.completed" && event.item?.type === "agent_message") {
       answer = event.item.text ?? answer;

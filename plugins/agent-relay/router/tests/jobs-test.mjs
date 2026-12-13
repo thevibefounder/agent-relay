@@ -79,10 +79,18 @@ try {
   assert.equal((await call(claude, "get_result", { job_id: review.job_id })).status, "running");
   const receipt = await result(claude, review.job_id);
   assert.equal(receipt.status, "completed");
-  assert.equal(receipt.session_bound, true);
+  assert.equal(receipt.session_bound, false);
+  assert.equal(receipt.session_id, undefined);
+  assert.equal(receipt.can_continue, false);
+  assert.equal(receipt.freshness.status, "untracked");
+  const reconnected = await connect("claude", "codex");
+  assert.deepEqual(await call(reconnected, "get_result", {
+    job_id: review.job_id, expected_project_root: project
+  }), receipt);
   const reviewLaunch = capture("codex");
   assert.match(reviewLaunch.prompt, /Review only.*leave project files untouched/);
   assert.ok(reviewLaunch.args.includes("read-only"));
+  assert.ok(reviewLaunch.args.includes("--ephemeral"));
   assert.ok(reviewLaunch.args.includes("--ignore-user-config"));
   assert.ok(reviewLaunch.args.includes("--ignore-rules"));
   assert.equal(reviewLaunch.args[reviewLaunch.args.indexOf("--model") + 1], "gpt-6.2-astra");

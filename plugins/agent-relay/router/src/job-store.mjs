@@ -29,7 +29,7 @@ export function jobStore(configDirectory, projectId, root, host) {
 
   function read(id, suffix) {
     checkDirectory();
-    const fd = openSync(file(id, suffix), constants.O_RDONLY | (constants.O_NOFOLLOW || 0));
+    const fd = openSync(file(id, suffix), constants.O_RDONLY | (constants.O_NONBLOCK || 0) | (constants.O_NOFOLLOW || 0));
     try {
       const stat = fstatSync(fd);
       checkPrivate(stat);
@@ -83,8 +83,8 @@ export function jobStore(configDirectory, projectId, root, host) {
             recovery_error: "Writer release was not confirmed; inspect the checkout and original job." } };
         }
       }
-      const { writer_claim_pending, ...visible } = receipt;
-      return { binding: start.binding, receipt: visible };
+      const { writer_claim_pending, inputEvidence, ...visible } = receipt;
+      return { binding: start.binding, receipt: visible, tracking: start.tracking, evidence: inputEvidence };
     } catch (error) {
       if (error.code !== "ENOENT") throw error;
       return { binding: start.binding, receipt: { ...start.receipt, status: "unknown", can_continue: false } };
@@ -93,12 +93,13 @@ export function jobStore(configDirectory, projectId, root, host) {
 
   return {
     recover,
-    start(receipt, identity) {
+    start(receipt, identity, tracking) {
       const binding = { agentId: identity.agentId, target: identity.target, root,
+        ephemeral: Boolean(identity.ephemeral), coordinator: identity.coordinator,
         model: identity.model, authMethod: identity.authMethod, appFact: Boolean(identity.appFact) };
-      publish(receipt.job_id, "start", { binding, receipt });
+      publish(receipt.job_id, "start", { binding, receipt, tracking });
     },
-    finish(receipt) { publish(receipt.job_id, "result", { ...receipt, ...(receipt.mode === "edit" && { writer_claim_pending: true }) }); },
+    finish(receipt, inputEvidence) { publish(receipt.job_id, "result", { ...receipt, inputEvidence, ...(receipt.mode === "edit" && { writer_claim_pending: true }) }); },
     released(id) { publish(id, "released", { job_id: id }); },
     claim(parentId, childId) {
       try { publish(parentId, "continuation", { job_id: childId }); }

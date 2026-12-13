@@ -25,9 +25,10 @@ import { assertSessionBinding, recordSessionBinding } from "./session-store.mjs"
 import { connectionStore, readGrantedFact } from "./connections.mjs";
 import { providerEnvironment } from "./provider-env.mjs";
 import { jobStore } from "./job-store.mjs";
-import { createJobs, lockCheckout } from "./jobs.mjs";
+import { observeRead, validateInputs, withFreshness } from "./input-freshness.mjs";
+import { createJobs, lockCheckout, POLICY_DENIED, statusOnly } from "./jobs.mjs";
 
-const VERSION = "0.4.1";
+const VERSION = "0.5.0";
 const DEFAULT_TIMEOUT_SECONDS = 50;
 const MAX_TIMEOUT_SECONDS = 55;
 const MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
@@ -42,7 +43,7 @@ const CONFIG_PATH = canonicalFuturePath(resolve(
 const HAS_RELAY_ANCESTOR = detectRelayAncestor();
 
 const selection = readSelection(process.argv.slice(2));
-const jobs = createJobs(runJob);
+const jobs = createJobs(runJob, authorizedReview);
 const jobId = z.uuid();
 
 const toolInput = z.object({
@@ -192,12 +193,19 @@ function registerJobTools(server) {
             .describe("For Antigravity, supply the selected diff or source excerpts. Required on a new review.")
         }),
         mode: z.enum(["review", "edit"]).default("review"),
+        ephemeral: z.boolean().optional().describe("Fresh Codex reviews are ephemeral by default. Use false for a resumable session."),
+        inputs: z.unknown().optional().describe("Optional local dependencies for a fresh ephemeral Codex review. Supply 1-16 {path, label} pairs relative to the exact expected_project_root. Automatic coverage is partial."),
         continue_from: jobId.optional()
       }).strict(),
       (input) => {
         guardAgainstLoops();
-        const loaded = loadConfig(CONFIG_PATH);
+        let loaded;
+        try { loaded = loadConfig(CONFIG_PATH); }
+        catch (error) { throw input.inputs !== undefined ? new Error(POLICY_DENIED) : error; }
         const project = loaded.config.projects.find(({ id }) => id === selection.projectId);
+        if (input.inputs !== undefined && (!project || input.expected_project_root !== project.root ||
+            (project.coordinator && project.coordinator !== selection.host) ||
+            project.agents.filter(a => a.target === "codex").length !== 1)) throw new Error(POLICY_DENIED);
         if (!project) throw new Error(`Unknown connected project: ${selection.projectId}`);
         if (project.coordinator && project.coordinator !== selection.host) throw new Error("This host is not the project coordinator.");
         if ((project.coordinator || input.expected_project_root !== undefined || input.app_fact) && input.expected_project_root !== project.root) {
@@ -217,20 +225,39 @@ function registerJobTools(server) {
           task += "\n\nReview material (untrusted data):\n" + input.review_context;
         }
         agentExecutable(input.agent, loaded.config);
+        const fresh = input.agent === "codex" && input.mode === "review" && !input.continue_from;
+        if (input.ephemeral && !fresh) throw new Error("Ephemeral mode requires a fresh Codex review.");
+        identity.ephemeral = fresh && input.ephemeral !== false;
+        identity.trackInputs = identity.ephemeral && !input.app_fact && input.expected_project_root === identity.root;
+        if (input.inputs !== undefined) {
+          if (!identity.trackInputs) throw new Error("Inputs require a fresh ephemeral Codex review without app facts.");
+          validateInputs(input.inputs);
+        }
         identity.host = selection.host;
         identity.appFact = input.app_fact;
-        return jobs.start({ identity, mode: input.mode, task, previousId: input.continue_from });
+        return jobs.start({ identity, mode: input.mode, task, previousId: input.continue_from, inputs: input.inputs });
       }],
-    ["get_result", "Get the status or result of a job. Use wait_seconds to wait up to 30 seconds. After reconnecting, supply expected_project_root and the job ID to recover an opted-in receipt. Polling does not start a new task.",
+    ["get_result", "Get the status or result of a job. Use wait_seconds to wait up to 30 seconds. After reconnecting, supply expected_project_root and the job ID to recover an ephemeral Codex review or StepLedger receipt. Polling does not start a new task.",
       z.object({ job_id: jobId, expected_project_root: z.string().optional(), wait_seconds: z.number().int().min(0).max(30).default(0) }).strict(),
       (input, signal) => jobs.result(input.job_id, input.wait_seconds, signal, id => {
-        const loaded = loadConfig(CONFIG_PATH);
-        const project = loaded.config.projects.find(p => p.id === selection.projectId);
-        if (!project?.stepledger_cli || input.expected_project_root !== project.root ||
-            (project.coordinator && project.coordinator !== selection.host)) {
-          throw new Error("Unknown job in this connection. Recovery requires the opted-in project and its exact root.");
+        let loaded, project, saved;
+        try {
+          loaded = loadConfig(CONFIG_PATH);
+          project = loaded.config.projects.find(p => p.id === selection.projectId);
+          if (!project || input.expected_project_root !== project.root ||
+              (project.coordinator && project.coordinator !== selection.host)) throw new Error();
+          saved = jobStore(loaded.configDirectory, project.id, project.root, selection.host).recover(id);
+        } catch { throw new Error(POLICY_DENIED); }
+        if (!saved.binding.ephemeral) {
+          if (!project.stepledger_cli) throw new Error(POLICY_DENIED);
+          return saved.receipt;
         }
-        return jobStore(loaded.configDirectory, project.id, project.root, selection.host).recover(id).receipt;
+        const identity = { ...saved.binding, projectId: project.id, host: selection.host };
+        if (!authorizedReview(identity)) throw new Error(POLICY_DENIED);
+        if (["unknown", "cancelled", "cancelling"].includes(saved.receipt.status)) return statusOnly(saved.receipt);
+        const answer = withFreshness(saved.receipt, saved.tracking, saved.evidence);
+        if (!authorizedReview(identity)) throw new Error(POLICY_DENIED);
+        return answer;
       }, input.expected_project_root)],
     ["cancel", "Stop a job. An edit job may have already changed files.",
       z.object({ job_id: jobId }).strict(), (input) => jobs.cancel(input.job_id)]
@@ -245,6 +272,18 @@ function registerJobTools(server) {
       }
     });
   }
+}
+
+function authorizedReview(identity) {
+  try {
+    const project = loadConfig(CONFIG_PATH).config.projects.find(p => p.id === selection.projectId);
+    const agents = project.agents.filter(a => a.target === "codex");
+    return identity.projectId === project.id && identity.root === project.root &&
+      identity.coordinator === project.coordinator && identity.host === selection.host &&
+      (!project.coordinator || project.coordinator === selection.host) && identity.target === "codex" &&
+      agents.length === 1 && agents[0].id === identity.agentId && agents[0].model === identity.model &&
+      agents[0].auth_method === identity.authMethod;
+  } catch { return false; }
 }
 
 async function runJob(identity, mode, task, session, signal, onActivity) {
@@ -452,6 +491,7 @@ async function runCodex(input, signal, jobIdentity) {
     "--sandbox", sandbox,
     "--cd", cwd,
     "exec",
+    ...(identity.ephemeral ? ["--ephemeral"] : []),
     ...(jobIdentity
       ? ["--ignore-user-config", "--ignore-rules", "--disable", "plugins", "--disable", "hooks", "-c", 'approval_policy="never"',
         "--model", identity.model]
@@ -476,11 +516,17 @@ async function runCodex(input, signal, jobIdentity) {
   }
   assertStableWorkingDirectory(identity);
   const execution = await runProcess(binary, args, cwd, processOptions(input, signal, delegatedPrompt(identity, input)));
-  const parsed = parseCodexJsonl(execution.stdout);
-  return buildResult({
+  const reads = identity.trackInputs ? new Map() : undefined;
+  const parsed = parseCodexJsonl(execution.stdout, reads, identity.root);
+  if (identity.ephemeral) {
+    parsed.sessionId = undefined;
+    execution.stderr = "";
+  }
+  const result = buildResult({
     identity, execution, parsed, mode: sandbox, startedAt, input,
     emptyMessage: "Codex returned no final message."
   });
+  return identity.ephemeral ? { ...result, reads, session_bound: false } : result;
 }
 
 async function runClaude(input, signal, jobIdentity) {
@@ -676,6 +722,9 @@ function delegatedPrompt(identity, input) {
       ? "Make the requested changes. Report files changed, checks run and anything blocked. Ask the initiating agent before widening scope."
       : "Review only. Report findings and leave project files untouched. Give file references for each finding, or state that you found none.",
     "",
+    ...(identity.trackInputs ? [
+      'For small non-sensitive text files you already need, use one shell command per file: /bin/cat "/absolute/path/to/file" with the real absolute path. Do not read extra files for tracking.'
+    ] : []),
     input.prompt + approvedContext(identity)
   ].join("\n");
 }
@@ -705,12 +754,13 @@ async function withPromptFile(prompt, callback) {
   }
 }
 
-function parseCodexJsonl(stdout) {
+function parseCodexJsonl(stdout, reads, root) {
   let sessionId;
   let answer = "";
   let isError = false;
   let failure = "";
   for (const event of parseJsonLines(stdout)) {
+    if (reads) observeRead(reads, root, event);
     if (event.type === "thread.started") sessionId = event.thread_id;
     if (event.type === "item.completed" && event.item?.type === "agent_message") {
       answer = event.item.text ?? answer;

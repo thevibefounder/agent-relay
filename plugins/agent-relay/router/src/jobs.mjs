@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { dirname } from "node:path";
 
+import { beginTracking, finishTracking, withFreshness } from "./input-freshness.mjs";
 import { jobStore } from "./job-store.mjs";
 import { writeCheckpoint } from "./stepledger.mjs";
 import { lockCheckout } from "./writer-lock.mjs";
@@ -10,7 +11,13 @@ export { lockCheckout } from "./writer-lock.mjs";
 
 const MAX_JOBS = 64;
 
-export function createJobs(run) {
+export const POLICY_DENIED = "Job unavailable under the current project policy.";
+
+export function statusOnly({ job_id, status, started_at, last_activity_at, elapsed_ms }) {
+  return { job_id, status, started_at, last_activity_at, elapsed_ms, can_continue: false };
+}
+
+export function createJobs(run, authorized) {
   const jobs = new Map();
 
   function get(id) {
@@ -19,8 +26,8 @@ export function createJobs(run) {
     return job;
   }
 
-  function start({ identity, mode, task, previousId }) {
-    const store = identity.stepLedgerCli && jobStore(dirname(identity.sessionsDirectory), identity.projectId, identity.root, identity.host);
+  function start({ identity, mode, task, previousId, inputs }) {
+    const store = (identity.stepLedgerCli || identity.ephemeral) && jobStore(dirname(identity.sessionsDirectory), identity.projectId, identity.root, identity.host);
     let session;
     let previous;
     if (previousId) {
@@ -30,6 +37,7 @@ export function createJobs(run) {
         previous = { receipt: saved.receipt, identity: saved.binding, finished: true };
       }
       if (!previous) throw new Error("Unknown job ID in this Relay connection.");
+      if (previous.identity.ephemeral) throw new Error("Ephemeral reviews cannot be continued. Start a new job.");
       if (previous.store && !store) throw new Error("Job recovery is disabled for this project.");
       if (identity.appFact || previous.identity.appFact) throw new Error("Start a fresh review for an app fact. Fact-bearing sessions cannot be continued.");
       const result = previous.receipt;
@@ -77,7 +85,8 @@ export function createJobs(run) {
     const initialReceipt = snapshot(job);
     try {
       if (store) {
-        store.start(initialReceipt, identity);
+        if (identity.trackInputs) job.tracking = beginTracking(identity.root, inputs);
+        store.start(initialReceipt, identity, job.tracking);
         if (previousId) store.claim(previousId, id);
       }
     } catch (error) {
@@ -99,6 +108,9 @@ export function createJobs(run) {
           controller.signal.throwIfAborted();
         }
         const result = await run(identity, mode, task, session, controller.signal, () => { job.lastActivity = Date.now(); });
+        if (result.ok && job.tracking && authorized(identity)) {
+          job.evidence = finishTracking(initialReceipt, job.tracking, result.reads);
+        }
         job.receipt = {
           ...job.receipt,
           status: controller.signal.aborted && !result.ok ? "cancelled" : result.ok ? "completed" : result.permission_denials?.length ? "blocked" : "failed",
@@ -146,7 +158,7 @@ export function createJobs(run) {
           // Persist the terminal result before giving another editor the claim.
           // Recovery treats any remaining writer lock as unknown.
           job.finalizing = false;
-          try { store.finish(snapshot(job)); }
+          try { store.finish(snapshot(job), job.evidence); }
           catch {
             saved = false;
             job.receipt.status = "unknown";
@@ -181,33 +193,49 @@ export function createJobs(run) {
       elapsed_ms: (job.finished ? job.lastActivity : Date.now()) - job.started };
   }
 
+  function deliver(job, expectedRoot) {
+    const receipt = snapshot(job);
+    if (!job.identity.ephemeral) return receipt;
+    if (!authorized(job.identity) || (expectedRoot !== undefined && expectedRoot !== job.identity.root)) {
+      throw new Error(POLICY_DENIED);
+    }
+    if (!job.finished || job.finalizing || ["unknown", "cancelled"].includes(receipt.status)) return statusOnly(receipt);
+    const answer = withFreshness(receipt, job.tracking, job.evidence);
+    if (!authorized(job.identity)) throw new Error(POLICY_DENIED);
+    return answer;
+  }
+
   async function result(id, waitSeconds, signal, recover, expectedRoot) {
     const job = jobs.get(id);
     if (!job) {
       if (recover) return recover(id);
       throw new Error("Unknown job ID in this Relay connection.");
     }
+    if (job.identity.ephemeral && (!authorized(job.identity) ||
+        (expectedRoot !== undefined && expectedRoot !== job.identity.root))) throw new Error(POLICY_DENIED);
     if (expectedRoot !== undefined && expectedRoot !== job.identity.root) throw new Error("Expected project root does not match the job.");
-    if (job.finished || !waitSeconds || signal?.aborted) return snapshot(job);
-    return new Promise((resolve) => {
+    if (job.finished || !waitSeconds || signal?.aborted) return deliver(job, expectedRoot);
+    await new Promise((resolve) => {
       const finish = () => {
         clearTimeout(timer);
         signal?.removeEventListener("abort", finish);
-        resolve(snapshot(job));
+        resolve();
       };
       const timer = setTimeout(finish, waitSeconds * 1000);
       signal?.addEventListener("abort", finish, { once: true });
       job.done.then(finish);
     });
+    return deliver(job, expectedRoot);
   }
 
   function cancel(id) {
     const job = get(id);
+    if (job.identity.ephemeral && !authorized(job.identity)) throw new Error(POLICY_DENIED);
     if (!job.finished && !job.finalizing) {
       job.receipt = { ...job.receipt, status: "cancelling" };
       job.controller.abort();
     }
-    return snapshot(job);
+    return job.identity.ephemeral ? statusOnly(snapshot(job)) : snapshot(job);
   }
 
   return { start, result, cancel };

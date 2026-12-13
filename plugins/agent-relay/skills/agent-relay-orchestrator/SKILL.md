@@ -13,8 +13,11 @@ If the server exposes `ask_agent`, give it the target CLI and a complete task.
 Pass `expected_project_root` from the checkout the user asked about and confirm the registration matches it. A project with a configured coordinator requires this field. Attach an `app_fact` only when the task needs a specific decision with an existing grant for the selected worker. Start a fresh job for each such handoff. A denied fact leaves that part of the review unresolved. Continue independent work and collect outstanding decisions for the user. Follow up when evidence or scope changes. Record the returned auth status, model and any permission denials.
 Use review mode by default and edit mode only for requested edits in a project
 configured to allow them. Poll `get_result` with its job ID until it finishes.
-Review the receipt and inspect the worktree after an interrupted edit. Use
-`continue_from` for a follow-up to the same agent and mode. The initiating
+Review the receipt and inspect the worktree after an interrupted edit. Fresh project Codex reviews are ephemeral by default. Check the returned
+`freshness` entries for changes on each result lookup. Coverage is partial.
+Supply optional local `inputs` for specific dependencies. Keep file names and
+labels free of secrets. Use `continue_from` only if `can_continue` is true.
+Choose `ephemeral: false` at the start if a Codex review will need follow-up. The initiating
 session owns the overall task and decides who goes next.
 
 For “have Gemini review this diff,” check the project's Antigravity identity,

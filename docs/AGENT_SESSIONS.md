@@ -60,3 +60,10 @@
 ## 2026-12-03 — Codex — v0.4.1 source release
 
 - Corrected the MIT copyright holder to TheVibeFounder Ventures LLC and updated the source edition and receipt version to 0.4.1.
+
+## 2026-12-13 — Codex Engineer and Docs Lead — v0.5.0 source candidate
+
+- Added automatic input tracking for ephemeral project Codex reviews. The README's automatic tracking section explains optional dependencies, recovery, privacy and coverage. The orchestration guide covers the continuation change.
+- Relative commands cannot establish a working directory. Restrict observation to exact successful absolute single-file reads, compare output against safely opened files and report partial coverage.
+- Author verification passed on source and bundle, including restart, policy changes, opt-out and path rejection. A disposable live review detected a stylesheet-only change after restart with no second worker. Independent release checks follow the frozen commit.
+- Author handoff 3/3. Tags: privacy, review, recovery, testing.

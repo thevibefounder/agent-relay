@@ -43,7 +43,7 @@ guide is needed.
 
 ## Install from this checkout
 
-The installer above downloads the pinned workshop release. This checkout contains the v0.4.1 source edition. Use the bundled commands below for the features in this checkout. Keep the checkout at a stable path and use a distinct registration name and policy when testing alongside the workshop.
+The installer above downloads the pinned workshop release. This checkout contains the v0.5.0 source edition. Use the bundled commands below for the features in this checkout. Keep the checkout at a stable path and use a distinct registration name and policy when testing alongside the workshop.
 
 From this checkout, run the project setup wizard with Node.js 20 or newer.
 
@@ -147,8 +147,8 @@ Relay policy contains paths, permissions and the selected model, not credentials
   the configured project folder and the same short scope instruction each time.
 - The call returns a job ID immediately. `get_result` can wait up to 30 seconds
   per call, while the job can run for up to 30 minutes. Receipts include elapsed time and the last observed worker activity. A quiet CLI can still be working. Keep the initiating CLI
-  connected until the job finishes. By default, receipts live in that connection. Projects with StepLedger enabled also save receipts locally.
-- Use `continue_from` with a completed job ID to resume the same agent in the
+  connected until the job finishes. Ephemeral Codex reviews and projects with StepLedger enabled save receipts locally. Other receipts live in the connection.
+- Use `continue_from` only with a completed job reporting `can_continue: true` to resume the same agent in the
   same mode. The initiating agent reads results and decides who goes next.
 - Relay permits one delegated writer per checkout. Edit results include Git
   status and diff stats before and after the job, plus the agent's answer.
@@ -169,6 +169,49 @@ v0.3.0 policies must be updated before those workers can run; Claude
 configurations using Bedrock or another provider are not supported by this
 direct-account route. Version 1 policies still require `--migrate-v1`.
 
+## Automatic review input tracking
+
+Use a project registration with a Codex worker, a CLI supporting `--ephemeral`, and your existing ChatGPT sign-in. For example, call `ask_agent` with
+
+```json
+{
+  "agent": "codex",
+  "mode": "review",
+  "expected_project_root": "/absolute/path/to/project",
+  "task": "Check the contrast of the Save button."
+}
+```
+
+Fresh project Codex reviews default to `--ephemeral`. Codex skips saving a session and Relay returns `can_continue: false`. To request a resumable conversation instead, set `"ephemeral": false` on the new review. Older CLIs that reject the flag fail the job. Edit jobs, other providers and legacy delegation keep their previous session behavior.
+
+Poll `get_result` with the returned `job_id` and the same `expected_project_root`. You can repeat this after restarting Relay with the same policy and host, even without StepLedger. The original answer stays fixed. The `freshness` field compares the tracked files with their current contents, without launching another worker. For example, an edit to the stylesheet might yield
+
+```json
+{
+  "status": "changed",
+  "coverage": "partial",
+  "entries": [
+    {"path":"styles.css","label":"file review","source":"observed","now":"changed","next_check":"Re-review 'file review' (styles.css)"}
+  ]
+}
+```
+
+**Coverage is always partial.** Relay asks Codex to read small, non-sensitive text files it already needs with one `/bin/cat "/absolute/path"` command per file. Relay recognizes successful completed command events in the exact `/bin/zsh -lc` or `/bin/bash -lc` wrapper, with a single double-quoted or unquoted absolute operand. It compares the returned text with the file at review completion. A match shows matching bytes at those points. It cannot prove comprehension or detect every intervening change. Searches, scripts, relative paths, compound commands, other shells and paths containing spaces or characters outside ASCII letters, digits, dot, slash, underscore and hyphen are outside automatic coverage. Relay skips hidden files, unsafe paths, leading-dash components and common credential names. Filename filters cannot identify every secret.
+
+For additional dependencies, include an optional `inputs` array like `[{"path":"ui/styles.css","label":"button contrast"}]`. Declared files are sampled before dispatch and at completion. An entry's source is `observed`, `declared` or `both`. Use canonical project-relative paths up to 256 UTF-8 bytes and nonempty labels up to 80 characters. Avoid sensitive names and labels. App-fact reviews, calls without the expected root and resumable jobs do not track inputs. Only fresh, ephemeral project Codex reviews with the exact root and no app fact accept declarations.
+
+| Status | Meaning |
+| --- | --- |
+| `uncertain` | Samples disagreed during the review, output was incomplete or evidence could not be verified. Recheck even after restoring a file. |
+| `unavailable` | A tracked file cannot be sampled now. |
+| `changed` | A tracked file differs from the review sample. |
+| `unchanged` | Only the listed sample comparisons matched. Other dependencies may have changed. |
+| `untracked` | No usable inputs were recorded. |
+
+The first applicable status in the table wins. The POSIX reader requires `/usr/bin/python3` with descriptor-relative file operations. It rejects symlinks, hardlinks and special files. It processes up to 16 files, 1 MiB each and 4 MiB per batch, with declarations taking priority. A batch can block Relay for up to five seconds. Inaccessible automatic inputs are omitted at completion. Unsupported hosts can still review with untracked coverage. Invalid or unavailable declarations stop dispatch.
+
+**Local storage and privacy.** Ephemeral describes the Codex session. Relay keeps private start and result records in a `jobs-<scope hash>` directory beside its policy. They include the answer, project identity, tracked paths, labels, per-job key and keyed fingerprints. Keep this directory outside version control and cloud sync. Tracking stores no raw command output and sends no file list or fingerprints to StepLedger. A provider can still receive anything its worker reads. Its answer may quote source. Keep secrets outside worker-accessible folders. Access is checked against the current binding on every ephemeral result read. A missing terminal receipt means the outcome is unknown. Retrieving a job never resubmits it.
+
 ## Local StepLedger checkpoints
 
 To opt in, initialize StepLedger for the exact project with `stepledger --project /absolute/project --json init`. Add `"stepledger_cli": "/absolute/trusted/install/bin/stepledger"` to that project in the private v2 Relay policy. Use an installation outside every connected checkout. An existing database from StepLedger schema v1 requires the operator to run its explicit migration before enabling the hook. Configure the same absolute `STEPLEDGER_HOME` for both processes if using a custom store.
@@ -177,11 +220,11 @@ Project-bound `ask_agent` jobs use the Relay job ID as the ledger run ID. Relay 
 
 The receipt's `checkpoint` field reports whether the write was confirmed. Relay makes one same-ID retry on exit 75 or a lost or malformed success response. Other nonzero exits surface immediately. If a terminal write remains unconfirmed, Relay reports the job as `unknown` and does not permit continuation. The receipt may contain the worker's bounded output and the ledger command and identical JSON input; an unexpected checkpoint exception can leave those recovery details unavailable. Inspect the original worker and ledger before reconciling any effects, and only replay the same write when its exact input and safety are established. Starting a new Relay job would dispatch work again.
 
-For jobs started with recovery enabled, a new client on the same host role and project registration can call `get_result` with the original `job_id` and exact `expected_project_root`. Any number of clients can read that receipt. Relay stores the bounded worker reply, diagnostics and session ID in operator-private files beside the policy under `jobs-<scope hash>/`. The StepLedger database contains only lifecycle metadata. A worker may quote task text in its reply.
+For jobs started with recovery enabled, a new client on the same host role and project registration can call `get_result` with the original `job_id` and exact `expected_project_root`. Any number of clients can read that receipt. Relay stores the bounded worker reply, diagnostics and any resumable session ID in operator-private files beside the policy under `jobs-<scope hash>/`. The StepLedger database contains only lifecycle metadata. A worker may quote task text in its reply.
 
 For an edit job, Relay persists its terminal receipt before releasing the checkout claim and records the release separately. An unconfirmed receipt save leaves the claim held; a recovered edit result is reported as unknown until its release record is confirmed. An interrupted host can leave a claim behind. Reconcile the original job and worker under a verified maintenance freeze before an operator removes an abandoned claim; do not infer safety from a PID alone.
 
-If Relay has a start record and cannot confirm the outcome, the new client sees `unknown`. The original worker might still be running. Check its records before taking further action. Reading a receipt never restarts work. After a completed, session-bound job, one explicit `continue_from` request may claim the next turn. Competing clients can inspect the winning job by its ID. Claims survive restarts and have no automatic expiry. Each later follow-up uses the most recent completed job ID. Starting without `continue_from` creates a separate job. Receipts from before recovery was enabled are available only through their original connection.
+If Relay has a start record and cannot confirm the outcome, the new client sees `unknown`. The original worker might still be running. Check its records before taking further action. Reading a receipt never restarts work. After a completed, session-bound job with `can_continue: true`, one explicit `continue_from` request may claim the next turn. Competing clients can inspect the winning job by its ID. Claims survive restarts and have no automatic expiry. Each later follow-up uses the most recent completed job ID. Starting without `continue_from` creates a separate job. Receipts from before recovery was enabled are available only through their original connection.
 
 ### Recover an occupied continuation claim
 
