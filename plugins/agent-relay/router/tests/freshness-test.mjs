@@ -35,10 +35,10 @@ async function connect() {
   };
 }
 
-function policyFor(model = "gpt-test") {
+function policyFor(model = "gpt-test", binding = {}) {
   writeFileSync(config, JSON.stringify({ version: 2, cli_paths: { codex: cli },
     projects: [{ id: "demo", root, coordinator: "claude", agents: [
-      { id: "review", target: "codex", role: "reviewer", can_write: false, auth_method: "chatgpt", model }
+      { id: "review", target: "codex", role: "reviewer", can_write: false, auth_method: "chatgpt", model, ...binding }
     ] }] }), { mode: 0o600 });
 }
 
@@ -160,6 +160,16 @@ else {
     }
     assert.doesNotMatch(JSON.stringify(result), /[0-9a-f]{64}|synthetic-private-body/);
     writeFileSync(file, text);
+    for (const binding of [{ auth_method: undefined }, { model: undefined }]) {
+      policyFor("gpt-test", binding);
+      for (const extra of [{ inputs }, { inputs: [{ path: "missing.css", label: "x" }] }, {}]) {
+        const denied = await next("ask_agent", { ...ask, ...extra }, true);
+        assert.equal(denied.error, "Job unavailable under the current project policy.");
+      }
+      assert.equal(readdirSync(store).length, 2);
+      assert.equal(readFileSync(log, "utf8"), "x");
+    }
+    policyFor();
     const declared = await next("ask_agent", { ...ask, inputs });
     const both = await next("get_result", { ...poll, job_id: declared.job_id });
     assert.deepEqual(both.freshness.entries.map(e => e.source), ["declared", "observed"]);

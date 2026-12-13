@@ -36158,6 +36158,7 @@ function registerJobTools(server) {
         if (matches.length !== 1) throw new Error(`Configure exactly one ${input2.agent} identity for this project.`);
         const identity = resolveDelegation(loaded, input2.agent, { project_id: project.id, agent_id: matches[0].id });
         if (input2.mode === "edit" && !identity.canWrite) throw new Error("Edits are disabled for this project and agent.");
+        if (input2.agent === "codex" && (identity.authMethod !== "chatgpt" || !identity.model)) throw new Error(POLICY_DENIED);
         let task = input2.task;
         if (input2.agent === "antigravity" && !input2.review_context && !input2.continue_from) {
           throw new Error("Supply the selected diff or excerpts in review_context for a new Antigravity review.");

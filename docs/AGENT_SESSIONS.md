@@ -67,3 +67,7 @@
 - Relative commands cannot establish a working directory. Restrict observation to exact successful absolute single-file reads, compare output against safely opened files and report partial coverage.
 - Author verification passed on source and bundle, including restart, policy changes, opt-out and path rejection. A disposable live review detected a stylesheet-only change after restart with no second worker. Independent release checks follow the frozen commit.
 - Author handoff 3/3. Tags: privacy, review, recovery, testing.
+
+## 2026-12-13 — Claude — Codex binding check before input sampling
+
+- `ask_agent` now rejects a Codex identity that has no ChatGPT login or model before it samples inputs, writes a start record or launches the CLI. Readable and missing inputs get the same policy error. A regression test covers both cases.
