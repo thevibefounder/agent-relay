@@ -146,7 +146,7 @@ console.log(JSON.stringify({schema_version:1, project:process.argv[3], created:t
   assert.deepEqual(await result(second, signalled.job_id), uncertain);
   assertOpenCheckpoint(signalled.job_id);
 
-  const { job_id: completed } = await call(first, "ask_agent", ask("complete fixture review"));
+  const { job_id: completed } = await call(first, "ask_agent", { ...ask("complete fixture review"), ephemeral: false });
   const saved = await result(first, completed);
   assert.equal(saved.status, "completed");
   assert.equal(saved.answer, "synthetic receipt");
@@ -194,6 +194,24 @@ console.log(JSON.stringify({schema_version:1, project:process.argv[3], created:t
   assert.equal(launches.length, 4);
   assert.deepEqual(launches.filter(x => x.resume).map(x => x.session), [saved.session_id]);
   console.log("PASS concurrent continuations share one winning job and exactly one resumed worker launch");
+
+  const settings = JSON.parse(readFileSync(config));
+  delete settings.projects[0].stepledger_cli;
+  writeFileSync(config, JSON.stringify(settings));
+  const disposable = await connect();
+  const review = await call(disposable, "ask_agent", ask("quiet review"));
+  const verdict = await result(disposable, review.job_id);
+  assert.equal(verdict.answer, "synthetic receipt");
+  assert.equal(verdict.session_bound, false);
+  assert.equal(verdict.can_continue, false);
+  assert.equal(verdict.session_id, undefined);
+  await close(disposable);
+  const fresh = await connect();
+  assert.deepEqual(await result(fresh, review.job_id), verdict);
+  assert.ok((await rpc(fresh, "get_result", { job_id: review.job_id })).isError);
+  assert.ok((await rpc(fresh, "get_result", { job_id: review.job_id, expected_project_root: base })).isError);
+  assert.equal(records(log).length, 5);
+  console.log("PASS ephemeral Claude verdict recovered without StepLedger or redispatch");
 } finally {
   for (const pid of hangingWorkers) {
     try { process.kill(pid, "SIGKILL"); } catch (error) { if (error.code !== "ESRCH") throw error; }

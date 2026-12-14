@@ -71,3 +71,10 @@
 ## 2026-12-13 — Claude — Codex binding check before input sampling
 
 - `ask_agent` now rejects a Codex identity that has no ChatGPT login or model before it samples inputs, writes a start record or launches the CLI. Readable and missing inputs get the same policy error. A regression test covers both cases.
+
+## 2026-12-14 — Codex — Quiet Claude project reviews
+
+- AR-DEC-005, AR-PLAN-005, AR-SPRINT-005. Fresh Claude reviews skip transcript persistence. Ordinary verdicts remain recoverable by job ID. Set `ephemeral: false` when follow-up turns are needed.
+- A CLI may return a session ID even for an unsaved review. Relay discards it before binding. App answers stay in memory and become inaccessible after revocation. Reconnecting returns only their status.
+- Author verification covered the source and bundle, restart without StepLedger, grant revocation, unchanged edit and legacy behavior, and explicit opt-out. Independent checks and live proof follow the commit.
+- Author handoff 2/3 pending independent verification. Tags: privacy, review, recovery, testing.

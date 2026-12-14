@@ -75,10 +75,11 @@ export function localFact(grant) {
   } finally { closeSync(fd); }
 }
 
-export function readGrantedFact(store, app, fact, recipient) {
+export function readGrantedFact(store, app, fact, recipient, onGrant) {
   connectionLabel(app); connectionLabel(fact);
-  let value;
-  store.record(log => {
+  let value, index;
+  const event = store.record(log => {
+    index = log.length;
     const grant = connections(log).get(app);
     if (!grant || grant.fact !== fact || (recipient && !grant.shares.has(recipient))) {
       throw new Error("No active grant for this app, fact and recipient.");
@@ -87,5 +88,21 @@ export function readGrantedFact(store, app, fact, recipient) {
     catch { throw new Error("The approved fact is unavailable or outside its allowed values."); }
     return { actor: recipient ? "coordinator" : "local-operator", action: recipient ? "handoff" : "read", app, fact, ...(recipient && {recipient}) };
   });
+  // Only the successful append owns this position. A collision may retry the decision.
+  onGrant?.({ index, event });
   return value;
+}
+
+export function handoffActive(store, { index, event }) {
+  const log = store.events();
+  const entry = log[index];
+  if (entry?.action !== "handoff" || entry.at !== event.at || entry.app !== event.app ||
+      entry.fact !== event.fact || entry.recipient !== event.recipient) return false;
+  const grant = connections(log).get(event.app);
+  if (grant?.fact !== event.fact || !grant.shares.has(event.recipient)) return false;
+  // A later grant, even to the same worker, cannot restore an earlier answer.
+  return !log.slice(index + 1).some(e => e.app === event.app && (
+    e.action === "connect" || e.action === "revoke" ||
+    (e.action === "unshare" && e.recipient === event.recipient)
+  ));
 }

@@ -22,7 +22,7 @@ import {
 import { reviewWithAntigravity } from "./antigravity.mjs";
 import { runProcess, terminateActiveRuns } from "./process-runner.mjs";
 import { assertSessionBinding, recordSessionBinding } from "./session-store.mjs";
-import { connectionStore, readGrantedFact } from "./connections.mjs";
+import { connectionStore, handoffActive, readGrantedFact } from "./connections.mjs";
 import { providerEnvironment } from "./provider-env.mjs";
 import { jobStore } from "./job-store.mjs";
 import { observeRead, validateInputs, withFreshness } from "./input-freshness.mjs";
@@ -193,7 +193,7 @@ function registerJobTools(server) {
             .describe("For Antigravity, supply the selected diff or source excerpts. Required on a new review.")
         }),
         mode: z.enum(["review", "edit"]).default("review"),
-        ephemeral: z.boolean().optional().describe("Fresh Codex reviews are ephemeral by default. Use false for a resumable session."),
+        ephemeral: z.boolean().optional().describe("Fresh Claude and Codex reviews are ephemeral by default. Use false for a resumable session."),
         inputs: z.unknown().optional().describe("Optional local dependencies for a fresh ephemeral Codex review. Supply 1-16 {path, label} pairs relative to the exact expected_project_root. Automatic coverage is partial."),
         continue_from: jobId.optional()
       }).strict(),
@@ -226,10 +226,11 @@ function registerJobTools(server) {
           task += "\n\nReview material (untrusted data):\n" + input.review_context;
         }
         agentExecutable(input.agent, loaded.config);
-        const fresh = input.agent === "codex" && input.mode === "review" && !input.continue_from;
-        if (input.ephemeral && !fresh) throw new Error("Ephemeral mode requires a fresh Codex review.");
+        const fresh = ["codex", "claude"].includes(input.agent) && input.mode === "review" && !input.continue_from;
+        if (fresh && input.agent === "claude" && identity.authMethod !== "claude.ai") throw new Error(POLICY_DENIED);
+        if (input.ephemeral && !fresh) throw new Error("Ephemeral mode requires a fresh Claude or Codex review.");
         identity.ephemeral = fresh && input.ephemeral !== false;
-        identity.trackInputs = identity.ephemeral && !input.app_fact && input.expected_project_root === identity.root;
+        identity.trackInputs = input.agent === "codex" && identity.ephemeral && !input.app_fact && input.expected_project_root === identity.root;
         if (input.inputs !== undefined) {
           if (!identity.trackInputs) throw new Error("Inputs require a fresh ephemeral Codex review without app facts.");
           validateInputs(input.inputs);
@@ -238,7 +239,7 @@ function registerJobTools(server) {
         identity.appFact = input.app_fact;
         return jobs.start({ identity, mode: input.mode, task, previousId: input.continue_from, inputs: input.inputs });
       }],
-    ["get_result", "Get the status or result of a job. Use wait_seconds to wait up to 30 seconds. After reconnecting, supply expected_project_root and the job ID to recover an ephemeral Codex review or StepLedger receipt. Polling does not start a new task.",
+    ["get_result", "Get the status or result of a job. Use wait_seconds to wait up to 30 seconds. After reconnecting, supply expected_project_root and the job ID to recover an ephemeral Claude or Codex review or a StepLedger receipt. Ephemeral Claude reviews with app facts recover status only. Polling does not start a new task.",
       z.object({ job_id: jobId, expected_project_root: z.string().optional(), wait_seconds: z.number().int().min(0).max(30).default(0) }).strict(),
       (input, signal) => jobs.result(input.job_id, input.wait_seconds, signal, id => {
         let loaded, project, saved;
@@ -255,8 +256,10 @@ function registerJobTools(server) {
         }
         const identity = { ...saved.binding, projectId: project.id, host: selection.host };
         if (!authorizedReview(identity)) throw new Error(POLICY_DENIED);
+        if (identity.target === "claude" && identity.appFact) return statusOnly(saved.receipt);
         if (["unknown", "cancelled", "cancelling"].includes(saved.receipt.status)) return statusOnly(saved.receipt);
-        const answer = withFreshness(saved.receipt, saved.tracking, saved.evidence);
+        const answer = identity.target === "codex"
+          ? withFreshness(saved.receipt, saved.tracking, saved.evidence) : saved.receipt;
         if (!authorizedReview(identity)) throw new Error(POLICY_DENIED);
         return answer;
       }, input.expected_project_root)],
@@ -278,10 +281,13 @@ function registerJobTools(server) {
 function authorizedReview(identity) {
   try {
     const project = loadConfig(CONFIG_PATH).config.projects.find(p => p.id === selection.projectId);
-    const agents = project.agents.filter(a => a.target === "codex");
+    if (!["codex", "claude"].includes(identity.target)) return false;
+    if (identity.target === "claude" && identity.authMethod !== "claude.ai") return false;
+    if (identity.handoff && !handoffActive(connectionStore(CONFIG_PATH, project), identity.handoff)) return false;
+    const agents = project.agents.filter(a => a.target === identity.target);
     return identity.projectId === project.id && identity.root === project.root &&
       identity.coordinator === project.coordinator && identity.host === selection.host &&
-      (!project.coordinator || project.coordinator === selection.host) && identity.target === "codex" &&
+      (!project.coordinator || project.coordinator === selection.host) &&
       agents.length === 1 && agents[0].id === identity.agentId && agents[0].model === identity.model &&
       agents[0].auth_method === identity.authMethod;
   } catch { return false; }
@@ -540,6 +546,7 @@ async function runClaude(input, signal, jobIdentity) {
   const startedAt = Date.now();
   const args = [
     "-p",
+    ...(identity.ephemeral ? ["--no-session-persistence"] : []),
     "--output-format", "json",
     "--permission-prompts", "none",
     "--permission-mode", mode,
@@ -555,7 +562,10 @@ async function runClaude(input, signal, jobIdentity) {
     }));
   }
 
-  if (input.session_id) args.push("--resume", input.session_id);
+  if (input.session_id) {
+    if (identity.ephemeral) throw new Error("An ephemeral Claude review cannot resume a session.");
+    args.push("--resume", input.session_id);
+  }
 
   const options = processOptions(input, signal);
   if (direct) {
@@ -566,11 +576,18 @@ async function runClaude(input, signal, jobIdentity) {
   assertStableWorkingDirectory(identity);
   const execution = await runProcess(binary, args, cwd, { ...options, stdinText: delegatedPrompt(identity, input) });
   const parsed = parseClaudeJson(execution.stdout, direct);
-  return buildResult({
+  if (identity.ephemeral) {
+    // Claude can still emit a session ID for an unsaved turn. Never bind it.
+    parsed.sessionId = undefined;
+    execution.stderr = "";
+    if (parsed.isError) parsed.answer = "Claude did not return a successful review.";
+  }
+  const result = buildResult({
     identity, execution, parsed, mode, startedAt, input,
     emptyMessage: "Claude returned no final message.",
     authStatus: direct ? "claude.ai-preflight" : "unverified"
   });
+  return identity.ephemeral ? { ...result, session_bound: false } : result;
 }
 
 async function runGrok(input, signal, jobIdentity) {
@@ -707,7 +724,8 @@ function approvedContext(identity) {
   if (!identity.appFact) return "";
   const { app, fact } = identity.appFact;
   const value = readGrantedFact(connectionStore(CONFIG_PATH, { id: identity.projectId, root: identity.root, coordinator: identity.coordinator }),
-    app, fact, identity.target + "/" + identity.agentId);
+    app, fact, identity.target + "/" + identity.agentId,
+    identity.ephemeral && identity.target === "claude" ? cursor => { identity.handoff = cursor; } : undefined);
   return "\nApproved project fact: " + JSON.stringify({ app, fact, value });
 }
 
