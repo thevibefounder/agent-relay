@@ -28,7 +28,7 @@ import { jobStore } from "./job-store.mjs";
 import { observeRead, validateInputs, withFreshness } from "./input-freshness.mjs";
 import { createJobs, lockCheckout, POLICY_DENIED, statusOnly } from "./jobs.mjs";
 
-const VERSION = "0.5.0";
+const VERSION = "0.6.0";
 const DEFAULT_TIMEOUT_SECONDS = 50;
 const MAX_TIMEOUT_SECONDS = 55;
 const MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
