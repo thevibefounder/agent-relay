@@ -9,6 +9,7 @@ var __export = (target, all) => {
 import { createServer } from "node:net";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { execFileSync } from "node:child_process";
+import { performance } from "node:perf_hooks";
 import {
   chmodSync,
   closeSync,
@@ -34570,20 +34571,24 @@ function sharedScope(version2, args, configPath) {
   verify();
   return { dir, verify, spec };
 }
-function checkPeer(socket, spec) {
+function checkPeer(socket, spec, deadline) {
   const bridge = spec.files[spec.bridge][0];
   const parent = spec.files[spec.parent][0];
-  const opts = { encoding: "utf8", timeout: 2e3, maxBuffer: 65536 };
+  const opts = () => {
+    const timeout = Math.min(2e3, Math.floor(deadline - performance.now()) - 100);
+    requireMatch(timeout > 0);
+    return { encoding: "utf8", timeout, killSignal: "SIGKILL", maxBuffer: 65536 };
+  };
   const fd = socket._handle?.fd;
   requireMatch(Number.isInteger(fd) && fd > 2);
   let pid = Number(execFileSync(
     bridge,
     ["--accept", bridge, parent],
-    { ...opts, stdio: [fd, "pipe", "ignore"] }
+    { ...opts(), stdio: [fd, "pipe", "ignore"] }
   ).trim());
   requireMatch(Number.isSafeInteger(pid) && pid > 1);
   for (let i = 0; i < 32 && pid > 1; i++) {
-    const line = execFileSync("/bin/ps", ["-ww", "-p", String(pid), "-o", "ppid=,command="], opts);
+    const line = execFileSync("/bin/ps", ["-ww", "-p", String(pid), "-o", "ppid=,command="], opts());
     const match = line.trim().match(/^(\d+)\s+([\s\S]+)$/);
     requireMatch(match && !/router\/(src|dist)\/server\.mjs(?:\s|$)/.test(match[2]));
     pid = Number(match[1]);
@@ -34614,6 +34619,7 @@ function share(scope2, openChannel2) {
     channels++;
     let channel;
     let handle;
+    const deadline = performance.now() + 4e3;
     const timeout = setTimeout(() => socket.destroy(), 4e3);
     socket.once("close", async () => {
       clearTimeout(timeout);
@@ -34631,11 +34637,12 @@ function share(scope2, openChannel2) {
       try {
         requireMatch(token.length === nonce.length && timingSafeEqual(nonce, token));
         verify();
-        checkPeer(socket, spec);
+        checkPeer(socket, spec, deadline);
         clearTimeout(timeout);
         channel = openChannel2();
         const transport = new StdioServerTransport(socket, socket, { maxBufferSize: 2 * 1024 * 1024 });
         handle = serveStdio(channel.factory, { transport, onerror: () => socket.destroy() });
+        requireMatch(performance.now() < deadline);
         socket.write("+");
         socket.resume();
       } catch {
@@ -36407,6 +36414,14 @@ function registerJobTools(server, jobs, check2) {
         }
         identity.host = selection.host;
         identity.appFact = input2.app_fact;
+        if (scope && identity.stepLedgerCli) {
+          const cli = identity.stepLedgerCli;
+          Object.defineProperty(identity, "stepLedgerCli", { enumerable: true, configurable: false, get() {
+            verifyRegistration();
+            if (!scope.spec.files[cli]) throw new Error(POLICY_DENIED);
+            return cli;
+          } });
+        }
         return jobs.start({ identity, mode: input2.mode, task, previousId: input2.continue_from, inputs: input2.inputs });
       }
     ],

@@ -288,6 +288,14 @@ function registerJobTools(server, jobs, check) {
         }
         identity.host = selection.host;
         identity.appFact = input.app_fact;
+        if (scope && identity.stepLedgerCli) {
+          const cli = identity.stepLedgerCli;
+          Object.defineProperty(identity, "stepLedgerCli", { enumerable: true, configurable: false, get() {
+            verifyRegistration();
+            if (!scope.spec.files[cli]) throw new Error(POLICY_DENIED);
+            return cli;
+          } });
+        }
         return jobs.start({ identity, mode: input.mode, task, previousId: input.continue_from, inputs: input.inputs });
       }],
     ["get_result", "Get the status or result of a job. Use wait_seconds to wait up to 30 seconds. After reconnecting, supply expected_project_root and the job ID to recover an ephemeral Claude or Codex review or a StepLedger receipt. Ephemeral Claude reviews with app facts recover status only. Polling does not start a new task.",

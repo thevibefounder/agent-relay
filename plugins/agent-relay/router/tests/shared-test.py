@@ -65,6 +65,13 @@ def close(p):
     assert p.wait(timeout=6) == 0, p.stderr.read(512)
 
 
+def peer_pid(p):
+    assert select.select([p.stderr], [], [], 5)[0], 'no peer pid'
+    line = p.stderr.readline().split()
+    assert len(line) == 2 and line[0] == b'peer', line
+    return int(line[1])
+
+
 def server_pid(endpoint):
     with socket.socket(socket.AF_UNIX) as probe:
         probe.connect(str(endpoint))
@@ -81,7 +88,12 @@ def test(folder, processes):
     bridge = shared / 'bridge'
     shutil.copyfile(ROUTER / 'dist/server.mjs', server)
     shutil.copyfile(ROUTER / 'shared/launch.py', launcher)
-    sp.run(['/usr/bin/cc', '-Wall', '-Werror', '-O2', ROUTER / 'shared/bridge.c', '-o', bridge], check=True)
+    # Test-only bridge reports the PID of its established broker peer on stderr.
+    source = (ROUTER / 'shared/bridge.c').read_text()
+    hook = 'int fd = attach(argv[1]);'
+    assert source.count(hook) == 1
+    sp.run(['/usr/bin/cc', '-Wall', '-Werror', '-O2', '-x', 'c', '-', '-o', bridge], text=True, check=True,
+           input=source.replace(hook, hook + ' { pid_t q = 0; socklen_t m = sizeof q; check(!getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &q, &m)); dprintf(2, "peer %d%c", q, 10); }'))
     project = folder / 'checkout'
     project.mkdir()
     mock = folder / 'fake'
@@ -128,6 +140,7 @@ echo '{"result":"synthetic verdict","is_error":false}'
     broker = server_pid(endpoint)
     hello(second)
     assert broker == server_pid(endpoint)
+    assert peer_pid(first) == peer_pid(second) == broker
     print('Two channels, one broker', broker, flush=True)
     assert ask(first, folder).get('isError')
     assert call(first, 'ask_agent', agent='claude', task='test', mode='edit',

@@ -2,6 +2,7 @@
 import { createServer } from "node:net";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { execFileSync } from "node:child_process";
+import { performance } from "node:perf_hooks";
 import {
   chmodSync, closeSync, fstatSync, lstatSync, openSync, readFileSync,
   readSync, realpathSync, statSync
@@ -83,18 +84,22 @@ export function sharedScope(version, args, configPath) {
   return { dir, verify, spec };
 }
 
-function checkPeer(socket, spec) {
+function checkPeer(socket, spec, deadline) {
   const bridge = spec.files[spec.bridge][0];
   const parent = spec.files[spec.parent][0];
-  const opts = { encoding: "utf8", timeout: 2000, maxBuffer: 65536 };
+  const opts = () => {
+    const timeout = Math.min(2000, Math.floor(deadline - performance.now()) - 100);
+    requireMatch(timeout > 0);
+    return { encoding: "utf8", timeout, killSignal: "SIGKILL", maxBuffer: 65536 };
+  };
   // spawnSync needs the numeric descriptor, not a libuv stream handle.
   const fd = socket._handle?.fd;
   requireMatch(Number.isInteger(fd) && fd > 2);
   let pid = Number(execFileSync(bridge, ["--accept", bridge, parent],
-    { ...opts, stdio: [fd, "pipe", "ignore"] }).trim());
+    { ...opts(), stdio: [fd, "pipe", "ignore"] }).trim());
   requireMatch(Number.isSafeInteger(pid) && pid > 1);
   for (let i = 0; i < 32 && pid > 1; i++) {
-    const line = execFileSync("/bin/ps", ["-ww", "-p", String(pid), "-o", "ppid=,command="], opts);
+    const line = execFileSync("/bin/ps", ["-ww", "-p", String(pid), "-o", "ppid=,command="], opts());
     const match = line.trim().match(/^(\d+)\s+([\s\S]+)$/);
     requireMatch(match && !/router\/(src|dist)\/server\.mjs(?:\s|$)/.test(match[2]));
     pid = Number(match[1]);
@@ -126,6 +131,7 @@ export function share(scope, openChannel) {
     channels++;
     let channel;
     let handle;
+    const deadline = performance.now() + 4000;
     const timeout = setTimeout(() => socket.destroy(), 4000);
     socket.once("close", async () => {
       clearTimeout(timeout);
@@ -142,11 +148,12 @@ export function share(scope, openChannel) {
       try {
         requireMatch(token.length === nonce.length && timingSafeEqual(nonce, token));
         verify();
-        checkPeer(socket, spec);
+        checkPeer(socket, spec, deadline);
         clearTimeout(timeout);
         channel = openChannel();
         const transport = new StdioServerTransport(socket, socket, { maxBufferSize: 2 * 1024 * 1024 });
         handle = serveStdio(channel.factory, { transport, onerror: () => socket.destroy() });
+        requireMatch(performance.now() < deadline);
         socket.write("+");
         socket.resume();
       } catch { socket.destroy(); }
