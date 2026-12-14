@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 
+import { sharedScope, share } from "./shared.mjs";
 import { detectRelayAncestor } from "./ancestry.mjs";
 import { directClaudeEnvironment, verifyClaudeLogin } from "./claude-login.mjs";
 import { createHash } from "node:crypto";
-import { accessSync, chmodSync, constants, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
+import { readFileSync, accessSync, chmodSync, constants, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { McpServer } from "@modelcontextprotocol/server";
@@ -28,7 +30,7 @@ import { jobStore } from "./job-store.mjs";
 import { observeRead, validateInputs, withFreshness } from "./input-freshness.mjs";
 import { createJobs, lockCheckout, POLICY_DENIED, statusOnly } from "./jobs.mjs";
 
-const VERSION = "0.6.0";
+const VERSION = "0.7.0";
 const DEFAULT_TIMEOUT_SECONDS = 50;
 const MAX_TIMEOUT_SECONDS = 55;
 const MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
@@ -42,8 +44,8 @@ const CONFIG_PATH = canonicalFuturePath(resolve(
 ));
 const HAS_RELAY_ANCESTOR = detectRelayAncestor();
 
+const scope = sharedScope(VERSION, process.argv.slice(2), CONFIG_PATH);
 const selection = readSelection(process.argv.slice(2));
-const jobs = createJobs(runJob, authorizedReview);
 const jobId = z.uuid();
 
 const toolInput = z.object({
@@ -66,7 +68,7 @@ const toolInput = z.object({
 // Monitor fatal exits without changing Node's exception or exit behavior.
 process.once("uncaughtExceptionMonitor", () => terminateActiveRuns("Agent Relay crashed.", true));
 process.once("exit", () => terminateActiveRuns("Agent Relay exited.", true));
-process.stdin.once("close", () => terminateActiveRuns("Agent Relay input closed."));
+if (!scope) process.stdin.once("close", () => terminateActiveRuns("Agent Relay input closed."));
 for (const [signal, exitCode] of [["SIGTERM", 143], ["SIGINT", 130]]) {
   process.once(signal, () => {
     terminateActiveRuns(`Agent Relay received ${signal}.`, true);
@@ -113,7 +115,50 @@ const agentDefinitions = {
   }
 };
 
-serveStdio(() => {
+function readPolicy() {
+  if (!scope) return loadConfig(CONFIG_PATH);
+  // Require a canonical policy. Even a replacement between the digest and
+  // validation reads must resolve to exactly the same authorized settings.
+  const bytes = readFileSync(CONFIG_PATH);
+  if (createHash("sha256").update(bytes).digest("hex") !== scope.spec.config) throw new Error(POLICY_DENIED);
+  const loaded = loadConfig(CONFIG_PATH);
+  if (!isDeepStrictEqual(loaded.config, JSON.parse(bytes.toString("utf8")))) throw new Error(POLICY_DENIED);
+  return loaded;
+}
+
+function verifyRegistration() {
+  if (!scope) return;
+  scope.verify();
+  const { config } = readPolicy();
+  const [project] = config.projects;
+  if (config.projects.length !== 1 || !selection.projectId || selection.host !== "codex" ||
+      project.coordinator !== selection.host || selection.projectId !== project.id ||
+      project.agents.some(a => a.can_write || !["claude", "grok"].includes(a.target) || !selection.targets.includes(a.target) || !scope.spec.files[config.cli_paths[a.target]]) ||
+      ROUTER_DEPTH !== 0 || HAS_RELAY_ANCESTOR) throw new Error(POLICY_DENIED);
+}
+
+function openChannel() {
+  const jobs = createJobs(runJob, authorizedReview);
+  let closed = false;
+  const check = () => {
+    if (closed) throw new Error(POLICY_DENIED);
+    verifyRegistration();
+  };
+  return {
+    factory: () => makeServer(jobs, check),
+    stop() { closed = true; },
+    drain: jobs.drain
+  };
+}
+
+if (scope) {
+  verifyRegistration();
+  share(scope, openChannel);
+} else {
+  serveStdio(openChannel().factory);
+}
+
+function makeServer(jobs, check) {
   const server = new McpServer(
     { name: selection.serverName, version: VERSION },
     { capabilities: { tools: {} } }
@@ -128,6 +173,7 @@ serveStdio(() => {
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false }
     },
     async () => {
+      check();
       const loaded = loadConfiguration();
       const agents = selection.targets.map((name) => describeAgent(name, loaded));
       const configuration = describeConfiguration(loaded);
@@ -142,7 +188,7 @@ serveStdio(() => {
   );
 
   if (selection.projectId) {
-    registerJobTools(server);
+    registerJobTools(server, jobs, check);
     return server;
   }
 
@@ -177,9 +223,9 @@ serveStdio(() => {
   }
 
   return server;
-});
+}
 
-function registerJobTools(server) {
+function registerJobTools(server, jobs, check) {
   const tools = [
     ["ask_agent", "Start a task in the connected project. Use edit mode only when the user requests edits. Use get_result with the returned job ID until the job finishes.",
       z.object({
@@ -200,7 +246,7 @@ function registerJobTools(server) {
       (input) => {
         guardAgainstLoops();
         let loaded;
-        try { loaded = loadConfig(CONFIG_PATH); }
+        try { loaded = readPolicy(); }
         catch (error) { throw input.inputs !== undefined ? new Error(POLICY_DENIED) : error; }
         const project = loaded.config.projects.find(({ id }) => id === selection.projectId);
         if (input.inputs !== undefined && (!project || input.expected_project_root !== project.root ||
@@ -244,7 +290,7 @@ function registerJobTools(server) {
       (input, signal) => jobs.result(input.job_id, input.wait_seconds, signal, id => {
         let loaded, project, saved;
         try {
-          loaded = loadConfig(CONFIG_PATH);
+          loaded = readPolicy();
           project = loaded.config.projects.find(p => p.id === selection.projectId);
           if (!project || input.expected_project_root !== project.root ||
               (project.coordinator && project.coordinator !== selection.host)) throw new Error();
@@ -269,7 +315,10 @@ function registerJobTools(server) {
   for (const [name, description, inputSchema, handle] of tools) {
     server.registerTool(name, { description, inputSchema }, async (input, context) => {
       try {
+        check();
+        if (scope && input.mode === "edit") throw new Error(POLICY_DENIED);
         const receipt = await handle(input, context.mcpReq.signal);
+        if (scope && name === "get_result") check();
         return { content: [{ type: "text", text: JSON.stringify(receipt) }], structuredContent: receipt };
       } catch (error) {
         return toolError(input.agent, error, input);
@@ -280,7 +329,7 @@ function registerJobTools(server) {
 
 function authorizedReview(identity) {
   try {
-    const project = loadConfig(CONFIG_PATH).config.projects.find(p => p.id === selection.projectId);
+    const project = readPolicy().config.projects.find(p => p.id === selection.projectId);
     if (!["codex", "claude"].includes(identity.target)) return false;
     if (identity.target === "claude" && identity.authMethod !== "claude.ai") return false;
     if (identity.handoff && !handoffActive(connectionStore(CONFIG_PATH, project), identity.handoff)) return false;
@@ -294,6 +343,7 @@ function authorizedReview(identity) {
 }
 
 async function runJob(identity, mode, task, session, signal, onActivity) {
+  verifyRegistration();
   if (session) assertSessionBinding(identity.sessionsDirectory, session, identity);
   const input = {
     project_id: identity.projectId, agent_id: identity.agentId, prompt: task,
@@ -572,6 +622,7 @@ async function runClaude(input, signal, jobIdentity) {
     options.env = directClaudeEnvironment(options.env);
     assertStableWorkingDirectory(identity);
     await verifyClaudeLogin(binary, cwd, { ...options, reportInterruption: false });
+    verifyRegistration();
   }
   assertStableWorkingDirectory(identity);
   const execution = await runProcess(binary, args, cwd, { ...options, stdinText: delegatedPrompt(identity, input) });
@@ -607,6 +658,7 @@ async function runGrok(input, signal, jobIdentity) {
     ];
     if (input.session_id) args.push("--resume", input.session_id);
     assertStableWorkingDirectory(identity);
+    verifyRegistration();
     return runProcess(binary, args, cwd, processOptions(input, signal));
   });
   const parsed = parseGrokJson(execution.stdout);
@@ -641,6 +693,7 @@ async function runMuse(input, signal) {
     else args.push("--disable-write", "--disable-shell");
     if (input.session_id) args.push("--session-id", input.session_id);
     assertStableWorkingDirectory(identity);
+    verifyRegistration();
     return runProcess(binary, args, cwd, processOptions(input, signal));
   });
   const parsed = parseMuseJsonl(execution.stdout);
@@ -712,7 +765,7 @@ function guardEditPermission(identity, requested) {
 
 function prepareDelegation(target, input) {
   guardAgainstLoops();
-  const loaded = loadConfig(CONFIG_PATH);
+  const loaded = readPolicy();
   const identity = resolveDelegation(loaded, target, input);
   if (identity.coordinator) throw new Error("Use this project’s coordinator registration and ask_agent.");
   guardEditPermission(identity, input.allow_edits);
@@ -925,7 +978,7 @@ function stripAnsi(value) {
 
 function loadConfiguration() {
   try {
-    return loadConfig(CONFIG_PATH);
+    return readPolicy();
   } catch (error) {
     return undefined;
   }
@@ -934,7 +987,7 @@ function loadConfiguration() {
 function describeConfiguration(loaded) {
   let error;
   if (!loaded) {
-    try { loadConfig(CONFIG_PATH); }
+    try { readPolicy(); }
     catch (caught) { error = errorMessage(caught); }
   }
   return {

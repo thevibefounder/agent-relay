@@ -84,3 +84,10 @@
 - AR-DEC-005, AR-PLAN-005 A1. Packaging follows the reviewed quiet Claude changes in PR #4, tree `f878623846e2a5522b9c1a8b1bc000711ef879c6`. No runtime behavior or workshop installer changes in this packaging step.
 - The preceding review passed independent Claude review, Codex QA and coordinator readback. An ordinary verdict survived restart without a second launch. Private app reviews return status only after restart and omit elapsed time.
 - Release checks compare the generated router against the previous tree with only its version changed. Tags: release, privacy, recovery.
+
+## 2026-12-15 — Codex Engineer and Docs Lead — Shared read-only registrations
+
+- AR-DEC-006, AR-PLAN-006 r4, AR-SPRINT-006. The Coordinator granted the macOS opt-in on the v0.6.0 base. The locked generated output is `router/dist/server.mjs`. The CLI bundle mentioned in the planning notes is a comparison target only and must remain identical.
+- See the README section on sharing a read-only project for installation, boundaries, recovery and rollback. The Python launcher pins the registration and owns broker startup. The compiled adapter carries stdio. The shared server separates MCP sessions and drains accepted jobs after disconnect.
+- The first experiment allowed cancellation by another client with a job ID. Keep job maps per channel, and use only the authorized durable store after reconnect. In native admission, pass a numeric socket descriptor to the peer checker. Passing a stream object to synchronous spawn failed on Node 22.
+- Author handoff 2/3. Synthetic acceptance covers simultaneous startup, scoped cancellation and recovery. Independent review, QA, coordinator readback and the single-registration pilot follow the frozen commit. Tags: isolation, privacy, recovery, tests, documentation.

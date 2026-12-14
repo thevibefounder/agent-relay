@@ -247,7 +247,10 @@ export function createJobs(run, authorized) {
     return job.identity.ephemeral ? statusOnly(snapshot(job)) : snapshot(job);
   }
 
-  return { start, result, cancel };
+  function drain() {
+    return Promise.allSettled([...jobs.values()].map(job => job.done));
+  }
+  return { start, result, cancel, drain };
 }
 
 function gitSnapshot(root) {
