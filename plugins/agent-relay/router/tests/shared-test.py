@@ -137,6 +137,15 @@ echo '{"result":"synthetic verdict","is_error":false}'
     assert jobs[0] != jobs[1]
     calls = project / 'calls'
     eventually(lambda: calls.exists() and len(calls.read_text().splitlines()) == 2)
+    # A non-durable job (not ephemeral, no StepLedger) stays with its origin.
+    kept = call(second, 'ask_agent', agent='claude', task='Check fixture', ephemeral=False,
+                expected_project_root=str(project))['structuredContent']['job_id']
+    eventually(lambda: len(calls.read_text().splitlines()) == 3)
+    assert get(first, kept).get('isError')
+    assert get(second, kept)['structuredContent']['status'] == 'running'
+    assert call(second, 'cancel', job_id=kept)['structuredContent']['status'] == 'cancelling'
+    eventually(lambda: get(second, kept)['structuredContent']['status'] == 'cancelled')
+    assert get(first, kept).get('isError')
     assert call(first, 'cancel', job_id=jobs[1]).get('isError')
     assert call(first, 'get_result', job_id=jobs[1]).get('isError')
     assert call(first, 'cancel', job_id=jobs[0])['structuredContent']['status'] == 'cancelling'
@@ -176,6 +185,11 @@ echo '{"result":"synthetic verdict","is_error":false}'
     denied(start(dict(env, STEPLEDGER_HOME=str(folder))))
     denied(start(override=[*args, '--with-grok', '--pin', key]))
     denied(start(override=[*args, '--pin', 'f' * 64]))
+    # Malformed, duplicate or implied shared mode never falls back to stock.
+    plain = [NODE, server, '--host', 'codex', '--project', 'sample']
+    for extra, e in ((['--shared=bad'], env), (['--shared', '--shared', key], env),
+                     ([], dict(env, RELAY_SCOPE='{}')), ([], dict(env, RELAY_LEASE='3'))):
+        denied(start(e, [*plain, *extra]))
     fourth = hello(start())
 
     # Auth fails even if an unrelated process knows the endpoint and/or nonce.
@@ -247,6 +261,14 @@ echo '{"result":"synthetic verdict","is_error":false}'
     policy.write_bytes(policy_bytes.replace(b'"can_write": false', b'"can_write": true'))
     denied(start(override=[*args, '--print-pin']))
     policy.write_bytes(policy_bytes)
+    # A real bridge from the trusted parent connects directly. Control first, then stale policy.
+    direct = dict(env, AGENT_RELAY_DEPTH='0', AGENT_ROUTER_DEPTH='0')
+    close(hello(start(direct, [bridge, directory])))
+    policy.write_bytes(policy_bytes + b'\n')
+    denied(start(direct, [bridge, directory]))
+    policy.write_bytes(policy_bytes)
+    close(hello(start(direct, [bridge, directory])))
+    assert server_pid(endpoint) == broker
     # Pinned bytes changed under a connected client, then restored.
     for file in (policy, mock, server):
         old = file.read_bytes()
@@ -265,7 +287,7 @@ echo '{"result":"synthetic verdict","is_error":false}'
     stock = hello(start(override=[NODE, server, '--host', 'codex', '--project', 'sample']))
     assert get(stock, jobs[1])['structuredContent']['answer'] == 'synthetic verdict'
     close(stock)
-    assert len(calls.read_text().splitlines()) == 2
+    assert len(calls.read_text().splitlines()) == 3
     print('Passed pin drift, idle retirement, restart and stock rollback', flush=True)
 
 if __name__ == '__main__':

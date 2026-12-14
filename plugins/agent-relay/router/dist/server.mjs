@@ -34541,7 +34541,12 @@ function fileGuard(files) {
   };
 }
 function sharedScope(version2, args, configPath) {
-  if (!args.includes("--shared")) return;
+  const flags = args.filter((arg) => arg.startsWith("--shared"));
+  if (!flags.length) {
+    requireMatch(process.env.RELAY_SCOPE === void 0 && process.env.RELAY_LEASE === void 0);
+    return;
+  }
+  requireMatch(flags.length === 1 && flags[0] === "--shared");
   const packed = process.env.RELAY_SCOPE;
   const key = createHash("sha256").update(packed).digest("hex");
   const spec = JSON.parse(packed);
@@ -36247,11 +36252,13 @@ var agentDefinitions = {
 };
 function readPolicy() {
   if (!scope) return loadConfig(CONFIG_PATH);
+  const loaded = loadConfig(CONFIG_PATH);
   const bytes = readFileSync7(CONFIG_PATH);
   if (createHash7("sha256").update(bytes).digest("hex") !== scope.spec.config) throw new Error(POLICY_DENIED);
-  const loaded = loadConfig(CONFIG_PATH);
-  if (!isDeepStrictEqual(loaded.config, JSON.parse(bytes.toString("utf8")))) throw new Error(POLICY_DENIED);
-  return loaded;
+  const source = bytes.toString("utf8");
+  const pinned = parseConfig(source);
+  if (!isDeepStrictEqual(pinned, JSON.parse(source)) || !isDeepStrictEqual(loaded.config, pinned)) throw new Error(POLICY_DENIED);
+  return { ...loaded, config: pinned };
 }
 function verifyRegistration() {
   if (!scope) return;
@@ -36261,6 +36268,7 @@ function verifyRegistration() {
   if (config2.projects.length !== 1 || !selection.projectId || selection.host !== "codex" || project.coordinator !== selection.host || selection.projectId !== project.id || project.agents.some((a) => a.can_write || !["claude", "grok"].includes(a.target) || !selection.targets.includes(a.target) || !scope.spec.files[config2.cli_paths[a.target]]) || ROUTER_DEPTH !== 0 || HAS_RELAY_ANCESTOR) throw new Error(POLICY_DENIED);
 }
 function openChannel() {
+  verifyRegistration();
   const jobs = createJobs(runJob, authorizedReview);
   let closed = false;
   const check2 = () => {

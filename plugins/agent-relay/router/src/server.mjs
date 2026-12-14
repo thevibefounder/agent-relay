@@ -19,6 +19,7 @@ import {
   canonicalFuturePath,
   describeProjects,
   loadConfig,
+  parseConfig,
   resolveDelegation
 } from "./config.mjs";
 import { reviewWithAntigravity } from "./antigravity.mjs";
@@ -117,13 +118,15 @@ const agentDefinitions = {
 
 function readPolicy() {
   if (!scope) return loadConfig(CONFIG_PATH);
-  // Require a canonical policy. Even a replacement between the digest and
-  // validation reads must resolve to exactly the same authorized settings.
+  // Check the canonical path and permissions, then make the exact hashed
+  // bytes authoritative. Both parses must equal the unnormalized raw JSON.
+  const loaded = loadConfig(CONFIG_PATH);
   const bytes = readFileSync(CONFIG_PATH);
   if (createHash("sha256").update(bytes).digest("hex") !== scope.spec.config) throw new Error(POLICY_DENIED);
-  const loaded = loadConfig(CONFIG_PATH);
-  if (!isDeepStrictEqual(loaded.config, JSON.parse(bytes.toString("utf8")))) throw new Error(POLICY_DENIED);
-  return loaded;
+  const source = bytes.toString("utf8");
+  const pinned = parseConfig(source);
+  if (!isDeepStrictEqual(pinned, JSON.parse(source)) || !isDeepStrictEqual(loaded.config, pinned)) throw new Error(POLICY_DENIED);
+  return { ...loaded, config: pinned };
 }
 
 function verifyRegistration() {
@@ -138,6 +141,8 @@ function verifyRegistration() {
 }
 
 function openChannel() {
+  // Shared admission revalidates pinned policy bytes after checkPeer, before ACK.
+  verifyRegistration();
   const jobs = createJobs(runJob, authorizedReview);
   let closed = false;
   const check = () => {

@@ -47,7 +47,13 @@ function fileGuard(files) {
 }
 
 export function sharedScope(version, args, configPath) {
-  if (!args.includes("--shared")) return;
+  // Decide shared mode before stock selection. A near miss never falls back.
+  const flags = args.filter(arg => arg.startsWith("--shared"));
+  if (!flags.length) {
+    requireMatch(process.env.RELAY_SCOPE === undefined && process.env.RELAY_LEASE === undefined);
+    return;
+  }
+  requireMatch(flags.length === 1 && flags[0] === "--shared");
   const packed = process.env.RELAY_SCOPE;
   const key = createHash("sha256").update(packed).digest("hex");
   const spec = JSON.parse(packed);

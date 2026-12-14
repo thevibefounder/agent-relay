@@ -190,7 +190,7 @@ export function canonicalFuturePath(value) {
   return join(canonicalAncestor, ...suffix);
 }
 
-function parseConfig(source) {
+export function parseConfig(source) {
   let raw;
   try {
     raw = JSON.parse(source);
