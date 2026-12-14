@@ -147,7 +147,7 @@ Relay policy contains paths, permissions and the selected model, not credentials
   the configured project folder and the same short scope instruction each time.
 - The call returns a job ID immediately. `get_result` can wait up to 30 seconds
   per call, while the job can run for up to 30 minutes. Receipts include elapsed time and the last observed worker activity. A quiet CLI can still be working. Keep the initiating CLI
-  connected until the job finishes. Ephemeral Codex reviews and projects with StepLedger enabled save receipts locally. Other receipts live in the connection.
+  connected until the job finishes. Ephemeral reviews and projects with StepLedger enabled save receipts locally. Other receipts live in the connection.
 - Use `continue_from` only with a completed job reporting `can_continue: true` to resume the same agent in the
   same mode. The initiating agent reads results and decides who goes next.
 - Relay permits one delegated writer per checkout. Edit results include Git
@@ -169,6 +169,27 @@ v0.3.0 policies must be updated before those workers can run; Claude
 configurations using Bedrock or another provider are not supported by this
 direct-account route. Version 1 policies still require `--migrate-v1`.
 
+## Quiet reviews and restart recovery
+
+Fresh project reviews sent through `ask_agent` use Claude Code’s `--no-session-persistence` or Codex’s `--ephemeral` by default. You can keep working in your main chat. Relay asks the CLI to skip saving a conversation, so there is no new review transcript for another app to import. This does not remove old chats or control provider-side retention. A CLI that rejects the option fails the job. Relay never retries it with session saving enabled.
+
+For example, from a Codex host call `ask_agent` with
+
+```json
+{
+  "agent": "claude",
+  "mode": "review",
+  "task": "Review the login form for accessibility issues.",
+  "expected_project_root": "/absolute/path/to/project"
+}
+```
+
+Save the returned job ID and keep Relay connected until completion. After a restart, use the same host and project registration and call `get_result` with that `job_id` and the exact `expected_project_root`. Relay checks the current binding and reads the original verdict from private local storage, even without StepLedger. It does not run the review again. An ephemeral review has no resumable session and returns `can_continue: false`.
+
+- To keep a conversation for follow-ups, set `"ephemeral": false` when you start the review. A saved transcript can appear in other apps that import sessions. Edits, continuations and legacy `delegate_to_*` tools retain their existing behavior.
+- An ephemeral Claude review with `app_fact` can quote the approved value. Read its answer on the original connection while the grant is still active. Unsharing or revoking blocks access, even after a new grant. After restart only the job status is available, including with StepLedger.
+- File tracking and the optional `inputs` parameter apply only to Codex. Keep Relay’s private receipts outside version control and cloud sync. Ordinary verdicts may quote files the worker read.
+
 ## Automatic review input tracking
 
 Use a project registration with a Codex worker, a CLI supporting `--ephemeral`, and your existing ChatGPT sign-in. For example, call `ask_agent` with
@@ -181,8 +202,6 @@ Use a project registration with a Codex worker, a CLI supporting `--ephemeral`, 
   "task": "Check the contrast of the Save button."
 }
 ```
-
-Fresh project Codex reviews default to `--ephemeral`. Codex skips saving a session and Relay returns `can_continue: false`. To request a resumable conversation instead, set `"ephemeral": false` on the new review. Older CLIs that reject the flag fail the job. Edit jobs, other providers and legacy delegation keep their previous session behavior.
 
 Poll `get_result` with the returned `job_id` and the same `expected_project_root`. You can repeat this after restarting Relay with the same policy and host, even without StepLedger. The original answer stays fixed. The `freshness` field compares the tracked files with their current contents, without launching another worker. For example, an edit to the stylesheet might yield
 
@@ -210,7 +229,7 @@ For additional dependencies, include an optional `inputs` array like `[{"path":"
 
 The first applicable status in the table wins. The POSIX reader requires `/usr/bin/python3` with descriptor-relative file operations. It rejects symlinks, hardlinks and special files. It processes up to 16 files, 1 MiB each and 4 MiB per batch, with declarations taking priority. A batch can block Relay for up to five seconds. Inaccessible automatic inputs are omitted at completion. Unsupported hosts can still review with untracked coverage. Invalid or unavailable declarations stop dispatch.
 
-**Local storage and privacy.** Ephemeral describes the Codex session. Relay keeps private start and result records in a `jobs-<scope hash>` directory beside its policy. They include the answer, project identity, tracked paths, labels, per-job key and keyed fingerprints. Keep this directory outside version control and cloud sync. Tracking stores no raw command output and sends no file list or fingerprints to StepLedger. A provider can still receive anything its worker reads. Its answer may quote source. Keep secrets outside worker-accessible folders. Access is checked against the current binding on every ephemeral result read. A missing terminal receipt means the outcome is unknown. Retrieving a job never resubmits it.
+**Local storage and privacy.** Ephemeral describes the worker session. Relay keeps private start and result records in a `jobs-<scope hash>` directory beside its policy. They include the answer, project identity, tracked paths, labels, per-job key and keyed fingerprints. Keep this directory outside version control and cloud sync. Tracking stores no raw command output and sends no file list or fingerprints to StepLedger. A provider can still receive anything its worker reads. Its answer may quote source. Keep secrets outside worker-accessible folders. Access is checked against the current binding on every ephemeral result read. A missing terminal receipt means the outcome is unknown. Retrieving a job never resubmits it.
 
 ## Local StepLedger checkpoints
 
@@ -286,7 +305,7 @@ node plugins/agent-relay/scripts/validate-package.mjs
 
 `npm test` includes a build and hermetic source/bundle tests; it makes no paid model calls. The distributable `router/dist/server.mjs` and `router/dist/relay.mjs` are committed and need no consumer npm dependencies.
 
-Opt-in real-provider proof (uses your signed-in Claude account and may use paid provider capacity):
+Opt-in legacy delegation test (saves a Claude session and may use paid provider capacity):
 
 ```bash
 cd plugins/agent-relay/router

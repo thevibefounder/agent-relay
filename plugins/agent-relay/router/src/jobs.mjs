@@ -158,7 +158,16 @@ export function createJobs(run, authorized) {
           // Persist the terminal result before giving another editor the claim.
           // Recovery treats any remaining writer lock as unknown.
           job.finalizing = false;
-          try { store.finish(snapshot(job), job.evidence); }
+          try {
+            const receipt = snapshot(job);
+            // A Claude answer may quote an app fact. Only its status survives reconnect.
+            if (identity.target === "claude" && identity.ephemeral && identity.appFact) {
+              store.finish({ job_id: id, project_root: identity.root, status: receipt.status,
+                can_continue: false, started_at: receipt.started_at, finished_at: receipt.last_activity_at });
+            } else {
+              store.finish(receipt, job.evidence);
+            }
+          }
           catch {
             saved = false;
             job.receipt.status = "unknown";
@@ -200,7 +209,7 @@ export function createJobs(run, authorized) {
       throw new Error(POLICY_DENIED);
     }
     if (!job.finished || job.finalizing || ["unknown", "cancelled"].includes(receipt.status)) return statusOnly(receipt);
-    const answer = withFreshness(receipt, job.tracking, job.evidence);
+    const answer = job.identity.target === "codex" ? withFreshness(receipt, job.tracking, job.evidence) : receipt;
     if (!authorized(job.identity)) throw new Error(POLICY_DENIED);
     return answer;
   }

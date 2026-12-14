@@ -95,6 +95,50 @@ try {
   assert.ok(reviewLaunch.args.includes("--ignore-rules"));
   assert.equal(reviewLaunch.args[reviewLaunch.args.indexOf("--model") + 1], "gpt-6.2-astra");
 
+  const askClaude = { agent: "claude", task: "Review this.", expected_project_root: project };
+  const quiet = await call(codex, "ask_agent", askClaude);
+  const original = await result(codex, quiet.job_id);
+  assert.equal(original.status, "completed");
+  assert.equal(original.session_bound, false);
+  assert.equal(original.can_continue, false);
+  assert.equal(original.session_id, undefined);
+  assert.equal(original.freshness, undefined);
+  assert.ok(capture("claude").args.includes("--no-session-persistence"));
+  assert.ok(!capture("claude").args.includes("--resume"));
+  const restarted = await connect("codex", "claude");
+  const poll = { job_id: quiet.job_id, expected_project_root: project };
+  assert.deepEqual(await call(restarted, "get_result", poll), original);
+  for (const reader of [codex, restarted]) {
+    assert.ok((await reader.callTool({ name: "ask_agent",
+      arguments: { ...askClaude, continue_from: quiet.job_id } })).isError);
+    assert.ok((await reader.callTool({ name: "get_result",
+      arguments: { ...poll, expected_project_root: temporary } })).isError);
+  }
+  const binding = enabled.projects[0].agents.find(a => a.target === "claude");
+  for (const change of [{ id: "replacement" }, { auth_method: undefined }, { model: "changed" }]) {
+    const modified = structuredClone(enabled);
+    Object.assign(modified.projects[0].agents.find(a => a.id === binding.id), change);
+    writeFileSync(config, JSON.stringify(modified));
+    for (const reader of [codex, restarted]) {
+      for (const name of ["get_result", "cancel"]) {
+        const denial = await reader.callTool({ name, arguments: name === "cancel" ? { job_id: quiet.job_id } : poll });
+        assert.equal(denial.isError, true);
+        if (name === "get_result") assert.match(denial.content[0].text, /unavailable under the current project policy/);
+      }
+    }
+  }
+  writeFileSync(config, JSON.stringify(enabled));
+  assert.deepEqual(await call(restarted, "get_result", poll), original);
+  const resumable = await call(codex, "ask_agent", { ...askClaude, ephemeral: false });
+  const saved = await result(codex, resumable.job_id);
+  assert.equal(saved.can_continue, true);
+  assert.equal(saved.session_id, "job-claude");
+  assert.ok(!capture("claude").args.includes("--no-session-persistence"));
+  const follow = await call(codex, "ask_agent", { ...askClaude, continue_from: resumable.job_id });
+  assert.equal((await result(codex, follow.job_id)).status, "completed");
+  assert.ok(capture("claude").args.includes("--resume"));
+  assert.ok(!capture("claude").args.includes("--no-session-persistence"));
+
   const edit = await call(codex, "ask_agent", { agent: "claude", task: "Implement this.", mode: "edit" });
   const busy = await claude.callTool({ name: "ask_agent", arguments: { agent: "codex", task: "Edit too.", mode: "edit" } });
   assert.equal(busy.isError, true);
@@ -104,6 +148,7 @@ try {
   assert.ok(editResult.git_after);
   assert.match(capture("claude").prompt, /Report files changed, checks run and anything blocked/);
   assert.ok(capture("claude").args.includes("acceptEdits"));
+  assert.ok(!capture("claude").args.includes("--no-session-persistence"));
 
   const continuation = await call(codex, "ask_agent", {
     agent: "claude", task: "Continue.", mode: "edit", continue_from: edit.job_id

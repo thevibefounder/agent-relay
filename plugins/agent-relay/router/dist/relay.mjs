@@ -20240,11 +20240,12 @@ function localFact(grant) {
     closeSync(fd);
   }
 }
-function readGrantedFact(store, app, fact, recipient) {
+function readGrantedFact(store, app, fact, recipient, onGrant) {
   connectionLabel(app);
   connectionLabel(fact);
-  let value;
-  store.record((log) => {
+  let value, index;
+  const event = store.record((log) => {
+    index = log.length;
     const grant = connections(log).get(app);
     if (!grant || grant.fact !== fact || recipient && !grant.shares.has(recipient)) {
       throw new Error("No active grant for this app, fact and recipient.");
@@ -20256,6 +20257,7 @@ function readGrantedFact(store, app, fact, recipient) {
     }
     return { actor: recipient ? "coordinator" : "local-operator", action: recipient ? "handoff" : "read", app, fact, ...recipient && { recipient } };
   });
+  onGrant?.({ index, event });
   return value;
 }
 
