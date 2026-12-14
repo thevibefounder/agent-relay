@@ -78,3 +78,9 @@
 - A CLI may return a session ID even for an unsaved review. Relay discards it before binding. App answers stay in memory and become inaccessible after revocation. Reconnecting returns only their status.
 - Author verification covered the source and bundle, restart without StepLedger, grant revocation, unchanged edit and legacy behavior, and explicit opt-out. Independent checks and live proof follow the commit.
 - Author handoff 2/3 pending independent verification. Tags: privacy, review, recovery, testing.
+
+## 2026-12-14 — Codex — Agent Relay v0.6.0 source packaging
+
+- AR-DEC-005, AR-PLAN-005 A1. Packaging follows the reviewed quiet Claude changes in PR #4, tree `f878623846e2a5522b9c1a8b1bc000711ef879c6`. No runtime behavior or workshop installer changes in this packaging step.
+- The preceding review passed independent Claude review, Codex QA and coordinator readback. An ordinary verdict survived restart without a second launch. Private app reviews return status only after restart and omit elapsed time.
+- Release checks compare the generated router against the previous tree with only its version changed. Tags: release, privacy, recovery.
