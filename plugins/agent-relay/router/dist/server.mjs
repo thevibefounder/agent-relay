@@ -34849,7 +34849,10 @@ function runProcess(binary, args, cwd, options = {}) {
     }, timeoutMilliseconds);
     timeoutTimer.unref?.();
     if (awaitingStartup) {
-      startupTimer = setTimeout(() => terminate(new Error("Provider did not confirm startup within 30 seconds.")), 3e4);
+      const deadline = options.startupTimeoutMilliseconds ?? 3e4;
+      startupTimer = setTimeout(() => terminate(new Error(
+        "Provider did not confirm startup within " + deadline / 1e3 + " seconds."
+      )), deadline);
       startupTimer.unref?.();
     } else if (stdinText === void 0) child.stdin.end();
     else child.stdin.end(stdinText, "utf8");
@@ -35812,11 +35815,6 @@ function withFreshness(receipt, tracking, evidence) {
   }
 }
 
-// src/jobs.mjs
-import { spawnSync as spawnSync3 } from "node:child_process";
-import { randomUUID as randomUUID4 } from "node:crypto";
-import { dirname as dirname4 } from "node:path";
-
 // src/stepledger.mjs
 import { dirname as dirname3, isAbsolute as isAbsolute3 } from "node:path";
 var exitCodes = /* @__PURE__ */ new Map([[1, "internal_error"], [2, "invalid_input"], [3, "storage_error"], [75, "storage_busy"]]);
@@ -35875,6 +35873,104 @@ async function writeCheckpoint(identity, jobId2, mode, phase) {
   }
   return { status: "unconfirmed", command, input: input2, code };
 }
+var bindThenExec = String.raw`
+import hashlib, json, os, subprocess, sys
+
+cli, root, job, home, pins, binary, *args = sys.argv[1:]
+pins = json.loads(pins)
+
+def verify():
+    # Shared brokers pin executable bytes. The second bind attempt must not
+    # run a replacement CLI, even after an ambiguous first response.
+    for path, (real, digest) in zip((cli, binary), pins):
+        if os.path.realpath(path) != real or os.stat(path).st_mode & 0o022:
+            sys.exit(1)
+        h = hashlib.sha256()
+        with open(path, "rb") as source:
+            for block in iter(lambda: source.read(524288), b""):
+                h.update(block)
+        if h.hexdigest() != digest:
+            sys.exit(1)
+
+env = {"HOME": os.environ["HOME"], "PATH": "/usr/bin:/bin"}
+if home:
+    env["STEPLEDGER_HOME"] = home
+event = job + "-started"
+cmd = [cli, "--project", root, "--json", "bind-worker", "--run", job, "--event", event]
+for attempt in range(2):
+    try:
+        verify()
+        child = subprocess.Popen(cmd, cwd=os.path.dirname(cli), env=env,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL)
+        with child:
+            data = child.stdout.read(16385)
+            if len(data) > 16384:
+                child.kill()
+                break
+            code = child.wait()
+        if code == 75:
+            continue
+        if code:
+            break
+        reply = json.loads(data.decode("utf-8"))
+        if (type(reply) is dict and type(reply.get("schema_version")) is int
+            and reply["schema_version"] == 1 and reply.get("project") == root
+            and reply.get("event_id") == event and reply.get("run_id") == job
+            and type(reply.get("created")) is bool):
+            print("bound", flush=True)
+            if os.read(0, 1) != b"+" or os.getcwd() != root:
+                sys.exit(1)
+            verify()
+            os.execv(binary, [binary, *args])
+    except (ValueError, RecursionError):
+        continue
+    except OSError:
+        break
+print("failed", flush=True)
+sys.exit(1)
+`;
+async function runBoundClaude(identity, jobId2, binary, args, options, files, verifyRegistration2) {
+  const home = process.env.STEPLEDGER_HOME || "";
+  if (!identity.stepLedgerCli || !jobId2 || identity.cwd !== identity.root || !isAbsolute3(binary) || home && !isAbsolute3(home)) {
+    throw new Error("StepLedger worker registration is not configured for this launch.");
+  }
+  const pins = files ? [files[identity.stepLedgerCli], files[binary]] : [];
+  if (pins.some((pin) => !Array.isArray(pin) || pin.length !== 2)) {
+    throw new Error("Worker executable is not pinned.");
+  }
+  verifyRegistration2?.();
+  const command = [
+    "-I",
+    "-B",
+    "-S",
+    "-c",
+    bindThenExec,
+    identity.stepLedgerCli,
+    identity.root,
+    jobId2,
+    home,
+    JSON.stringify(pins),
+    binary,
+    ...args
+  ];
+  const result = await runProcess("/usr/bin/python3", command, identity.cwd, {
+    ...options,
+    stdinText: "+" + options.stdinText,
+    startupTimeoutMilliseconds: 7e4,
+    validateFirstLine(line) {
+      verifyRegistration2?.();
+      options.signal?.throwIfAborted();
+      if (line !== "bound") throw new Error("StepLedger worker registration failed before dispatch.");
+    }
+  });
+  return { ...result, stdout: result.stdout.slice("bound\n".length) };
+}
+
+// src/jobs.mjs
+import { spawnSync as spawnSync3 } from "node:child_process";
+import { randomUUID as randomUUID4 } from "node:crypto";
+import { dirname as dirname4 } from "node:path";
 
 // src/writer-lock.mjs
 import { createHash as createHash6 } from "node:crypto";
@@ -36015,7 +36111,7 @@ function createJobs(run, authorized) {
         }
         const result2 = await run(identity, mode, task, session, controller.signal, () => {
           job.lastActivity = Date.now();
-        });
+        }, id);
         if (result2.ok && job.tracking && authorized(identity)) {
           job.evidence = finishTracking(initialReceipt, job.tracking, result2.reads);
         }
@@ -36272,7 +36368,7 @@ function verifyRegistration() {
   scope.verify();
   const { config: config2 } = readPolicy();
   const [project] = config2.projects;
-  if (config2.projects.length !== 1 || !selection.projectId || selection.host !== "codex" || project.coordinator !== selection.host || selection.projectId !== project.id || project.agents.some((a) => a.can_write || !["claude", "grok"].includes(a.target) || !selection.targets.includes(a.target) || !scope.spec.files[config2.cli_paths[a.target]]) || ROUTER_DEPTH !== 0 || HAS_RELAY_ANCESTOR) throw new Error(POLICY_DENIED);
+  if (config2.projects.length !== 1 || !selection.projectId || selection.host !== "codex" || selection.bindClaude && (!project.stepledger_cli || !scope.spec.files[project.stepledger_cli] || !project.agents.some((a) => a.target === "claude")) || project.coordinator !== selection.host || selection.projectId !== project.id || project.agents.some((a) => a.can_write || !["claude", "grok"].includes(a.target) || !selection.targets.includes(a.target) || !scope.spec.files[config2.cli_paths[a.target]]) || ROUTER_DEPTH !== 0 || HAS_RELAY_ANCESTOR) throw new Error(POLICY_DENIED);
 }
 function openChannel() {
   verifyRegistration();
@@ -36412,6 +36508,10 @@ function registerJobTools(server, jobs, check2) {
           if (!identity.trackInputs) throw new Error("Inputs require a fresh ephemeral Codex review without app facts.");
           validateInputs(input2.inputs);
         }
+        if (selection.bindClaude && input2.agent === "claude" && input2.mode === "review") {
+          if (!identity.stepLedgerCli) throw new Error("Worker binding requires a StepLedger CLI.");
+          identity.bindClaude = true;
+        }
         identity.host = selection.host;
         identity.appFact = input2.app_fact;
         if (scope && identity.stepLedgerCli) {
@@ -36485,13 +36585,14 @@ function authorizedReview(identity) {
     return false;
   }
 }
-async function runJob(identity, mode, task, session, signal, onActivity) {
+async function runJob(identity, mode, task, session, signal, onActivity, ledgerJobId) {
   verifyRegistration();
   if (session) assertSessionBinding(identity.sessionsDirectory, session, identity);
   const input2 = {
     project_id: identity.projectId,
     agent_id: identity.agentId,
     prompt: task,
+    ledgerJobId,
     allow_edits: mode === "edit",
     timeout_seconds: 30 * 60,
     session_id: session,
@@ -36527,6 +36628,11 @@ function readSelection(args) {
   const targetIndex = args.indexOf("--target");
   const targetsIndex = args.indexOf("--targets");
   const projectId = readProjectPin(args);
+  const binding = args.filter((arg) => arg.startsWith("--bind-claude"));
+  const bindClaude = binding.length > 0;
+  if (bindClaude && (binding.length !== 1 || binding[0] !== "--bind-claude-worker" || !projectId || hostIndex < 0)) {
+    throw new Error("Worker binding requires one project registration and one exact flag.");
+  }
   const supplied = [hostIndex, targetIndex, targetsIndex].filter((index) => index >= 0);
   if (supplied.length !== 1) usageAndExit();
   if (hostIndex >= 0) {
@@ -36536,6 +36642,7 @@ function readSelection(args) {
     if (host !== "gemini" && projectId && loadConfiguration()?.config.projects.find((project) => project.id === projectId)?.agents.some((agent) => agent.target === "antigravity")) providers.push("antigravity");
     return {
       host,
+      bindClaude,
       projectId,
       targets: providers.filter((name) => name !== host),
       serverName: `agent-relay-${host}`
@@ -36770,7 +36877,8 @@ async function runClaude(input2, signal, jobIdentity) {
     verifyRegistration();
   }
   assertStableWorkingDirectory(identity);
-  const execution = await runProcess(binary, args, cwd, { ...options, stdinText: delegatedPrompt(identity, input2) });
+  const launch = { ...options, stdinText: delegatedPrompt(identity, input2) };
+  const execution = identity.bindClaude ? await runBoundClaude(identity, input2.ledgerJobId, binary, args, launch, scope?.spec.files, verifyRegistration) : await runProcess(binary, args, cwd, launch);
   const parsed = parseClaudeJson(execution.stdout, direct);
   if (identity.ephemeral) {
     parsed.sessionId = void 0;

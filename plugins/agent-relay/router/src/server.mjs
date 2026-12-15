@@ -29,6 +29,7 @@ import { connectionStore, handoffActive, readGrantedFact } from "./connections.m
 import { providerEnvironment } from "./provider-env.mjs";
 import { jobStore } from "./job-store.mjs";
 import { observeRead, validateInputs, withFreshness } from "./input-freshness.mjs";
+import { runBoundClaude } from "./stepledger.mjs";
 import { createJobs, lockCheckout, POLICY_DENIED, statusOnly } from "./jobs.mjs";
 
 const VERSION = "0.7.0";
@@ -135,6 +136,8 @@ function verifyRegistration() {
   const { config } = readPolicy();
   const [project] = config.projects;
   if (config.projects.length !== 1 || !selection.projectId || selection.host !== "codex" ||
+      (selection.bindClaude && (!project.stepledger_cli || !scope.spec.files[project.stepledger_cli] ||
+        !project.agents.some(a => a.target === "claude"))) ||
       project.coordinator !== selection.host || selection.projectId !== project.id ||
       project.agents.some(a => a.can_write || !["claude", "grok"].includes(a.target) || !selection.targets.includes(a.target) || !scope.spec.files[config.cli_paths[a.target]]) ||
       ROUTER_DEPTH !== 0 || HAS_RELAY_ANCESTOR) throw new Error(POLICY_DENIED);
@@ -286,6 +289,10 @@ function registerJobTools(server, jobs, check) {
           if (!identity.trackInputs) throw new Error("Inputs require a fresh ephemeral Codex review without app facts.");
           validateInputs(input.inputs);
         }
+        if (selection.bindClaude && input.agent === "claude" && input.mode === "review") {
+          if (!identity.stepLedgerCli) throw new Error("Worker binding requires a StepLedger CLI.");
+          identity.bindClaude = true;
+        }
         identity.host = selection.host;
         identity.appFact = input.app_fact;
         if (scope && identity.stepLedgerCli) {
@@ -355,11 +362,11 @@ function authorizedReview(identity) {
   } catch { return false; }
 }
 
-async function runJob(identity, mode, task, session, signal, onActivity) {
+async function runJob(identity, mode, task, session, signal, onActivity, ledgerJobId) {
   verifyRegistration();
   if (session) assertSessionBinding(identity.sessionsDirectory, session, identity);
   const input = {
-    project_id: identity.projectId, agent_id: identity.agentId, prompt: task,
+    project_id: identity.projectId, agent_id: identity.agentId, prompt: task, ledgerJobId,
     allow_edits: mode === "edit", timeout_seconds: 30 * 60, session_id: session, job: true, reportInterruption: Boolean(identity.stepLedgerCli), onActivity
   };
   return agentDefinitions[identity.target].run(input, signal, identity);
@@ -392,6 +399,11 @@ function readSelection(args) {
   const targetIndex = args.indexOf("--target");
   const targetsIndex = args.indexOf("--targets");
   const projectId = readProjectPin(args);
+  const binding = args.filter(arg => arg.startsWith("--bind-claude"));
+  const bindClaude = binding.length > 0;
+  if (bindClaude && (binding.length !== 1 || binding[0] !== "--bind-claude-worker" || !projectId || hostIndex < 0)) {
+    throw new Error("Worker binding requires one project registration and one exact flag.");
+  }
   const supplied = [hostIndex, targetIndex, targetsIndex].filter((index) => index >= 0);
   if (supplied.length !== 1) usageAndExit();
 
@@ -403,6 +415,7 @@ function readSelection(args) {
         ?.agents.some((agent) => agent.target === "antigravity")) providers.push("antigravity");
     return {
       host,
+      bindClaude,
       projectId,
       targets: providers.filter((name) => name !== host),
       serverName: `agent-relay-${host}`
@@ -638,7 +651,10 @@ async function runClaude(input, signal, jobIdentity) {
     verifyRegistration();
   }
   assertStableWorkingDirectory(identity);
-  const execution = await runProcess(binary, args, cwd, { ...options, stdinText: delegatedPrompt(identity, input) });
+  const launch = { ...options, stdinText: delegatedPrompt(identity, input) };
+  const execution = identity.bindClaude
+    ? await runBoundClaude(identity, input.ledgerJobId, binary, args, launch, scope?.spec.files, verifyRegistration)
+    : await runProcess(binary, args, cwd, launch);
   const parsed = parseClaudeJson(execution.stdout, direct);
   if (identity.ephemeral) {
     // Claude can still emit a session ID for an unsaved turn. Never bind it.

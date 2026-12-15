@@ -182,6 +182,41 @@ echo '{"result":"synthetic verdict","is_error":false}'
     def runtime_for(digest):
         return directory.parent / digest[:40]
 
+    # Tracking is explicit, requires a ledger, and changes the broker identity.
+    bound = [*args, '--bind-claude-worker']
+    denied(start(override=[*bound, '--print-pin']))
+    tracked = folder / 'tracked' / 'config.json'
+    tracked.parent.mkdir()
+    settings = json.loads(policy.read_bytes())
+    ledger = folder / 'ledger'
+    ledger.write_text("""#!/usr/bin/python3
+import json, sys
+from pathlib import Path
+cmd = sys.argv[4]
+if cmd == 'bind-worker':
+    Path('bound').touch()
+    sys.exit(2)
+body = json.load(sys.stdin)
+print(json.dumps(dict(schema_version=1, project=sys.argv[2], created=True,
+                      run_id=body['run_id'], event_id=body.get('event_id'))))
+""")
+    ledger.chmod(0o700)
+    settings['projects'][0]['stepledger_cli'] = str(ledger)
+    tracked.write_text(json.dumps(settings))
+    tracking = dict(env, AGENT_RELAY_CONFIG=str(tracked))
+    plain_key = pin(tracking)
+    bound_key = sp.check_output([*bound, '--print-pin'], env=tracking, text=True).strip()
+    assert plain_key != bound_key
+    denied(start(tracking, [*bound, '--pin', plain_key]))
+    denied(start(tracking, [*args, '--pin', bound_key]))
+    denied(start(tracking, [*bound, '--bind-claude-worker', '--pin', bound_key]))
+    client = hello(start(tracking, [*bound, '--pin', bound_key]))
+    refused = ask(client)['structuredContent']['job_id']
+    eventually(lambda: get(client, refused)['structuredContent']['status'] in ('unknown', 'failed'))
+    assert (folder / 'bound').exists() and len(calls.read_text().splitlines()) == 3
+    close(client)
+    print('Passed distinct binding pin and refusal before Claude dispatch', flush=True)
+
     # Distinct config directories with identical bytes must not share receipts.
     alias = folder / 'separate' / 'config.json'
     alias.parent.mkdir()

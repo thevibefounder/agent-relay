@@ -18,6 +18,7 @@ const worker = join(base, "worker.cjs");
 const log = join(base, "launches.jsonl");
 const ledgerLog = join(base, "events.jsonl");
 const realLedger = process.env.AGENT_RELAY_TEST_STEPLEDGER;
+const bindWorker = Boolean(realLedger && process.env.AGENT_RELAY_TEST_BIND_WORKER === "1");
 const ledger = realLedger || join(base, "ledger.cjs");
 const ledgerHome = join(base, "ledger-data");
 const connections = new Set();
@@ -33,10 +34,10 @@ function records(path) {
   return existsSync(path) ? readFileSync(path, "utf8").trimEnd().split("\n").filter(Boolean).map(s => JSON.parse(s)) : [];
 }
 
-async function connect() {
+async function connect(binding = bindWorker) {
   const client = new Client({ name: "relay-recovery-test", version: "1.0" });
   const transport = new StdioClientTransport({
-    command: process.execPath, args: [server, "--host", "codex", "--project", "sample"],
+    command: process.execPath, args: [server, "--host", "codex", "--project", "sample", ...(binding ? ["--bind-claude-worker"] : [])],
     env: { PATH: process.env.PATH, HOME: base, AGENT_RELAY_CONFIG: config, STEPLEDGER_HOME: ledgerHome }
   });
   connections.add(transport);
@@ -117,6 +118,11 @@ console.log(JSON.stringify({schema_version:1, project:process.argv[3], created:t
   const interrupted = await call(origin, "ask_agent", ask("hold-worker-open before crash"));
   const launch = await awaitLaunch(1);
   hangingWorkers.add(launch.pid);
+  if (bindWorker) {
+    const view = ledgerCommand("handoff", "--run", interrupted.job_id).handoff;
+    assert.equal(view.unresolved[0].worker, "live");
+    assert.equal(view.action, "wait");
+  }
   // Freeze Relay before killing its worker to force a crash before the terminal receipt.
   process.kill(origin.transport.pid, "SIGSTOP");
   process.kill(launch.pid, "SIGKILL");
@@ -134,6 +140,13 @@ console.log(JSON.stringify({schema_version:1, project:process.argv[3], created:t
     assert.equal(denied.isError, true);
   }
   assertOpenCheckpoint(interrupted.job_id);
+  if (bindWorker) {
+    const view = ledgerCommand("handoff", "--run", interrupted.job_id).handoff;
+    assert.equal(view.unresolved[0].worker, "not_found");
+    assert.equal(view.action, "inspect");
+    assert.equal(view.automatic_retry, false);
+    console.log("PASS registered worker observed before and after crash");
+  }
   assert.equal(records(log).length, 1);
   console.log("PASS worker and Relay killed mid-step, two clients see unknown, no second dispatch");
 
@@ -198,7 +211,14 @@ console.log(JSON.stringify({schema_version:1, project:process.argv[3], created:t
   const settings = JSON.parse(readFileSync(config));
   delete settings.projects[0].stepledger_cli;
   writeFileSync(config, JSON.stringify(settings));
-  const disposable = await connect();
+  if (bindWorker) {
+    const denied = await rpc(second, "ask_agent", ask("missing CLI"));
+    assert.equal(denied.isError, true);
+    assert.match(denied.content[0].text, /requires a StepLedger CLI/);
+    assert.equal(records(log).length, 4);
+    console.log("PASS required binding rejects missing CLI before dispatch");
+  }
+  const disposable = await connect(false);
   const review = await call(disposable, "ask_agent", ask("quiet review"));
   const verdict = await result(disposable, review.job_id);
   assert.equal(verdict.answer, "synthetic receipt");
@@ -206,7 +226,7 @@ console.log(JSON.stringify({schema_version:1, project:process.argv[3], created:t
   assert.equal(verdict.can_continue, false);
   assert.equal(verdict.session_id, undefined);
   await close(disposable);
-  const fresh = await connect();
+  const fresh = await connect(false);
   assert.deepEqual(await result(fresh, review.job_id), verdict);
   assert.ok((await rpc(fresh, "get_result", { job_id: review.job_id })).isError);
   assert.ok((await rpc(fresh, "get_result", { job_id: review.job_id, expected_project_root: base })).isError);

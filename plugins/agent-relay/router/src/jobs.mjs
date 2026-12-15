@@ -107,7 +107,7 @@ export function createJobs(run, authorized) {
           startedCheckpoint = true;
           controller.signal.throwIfAborted();
         }
-        const result = await run(identity, mode, task, session, controller.signal, () => { job.lastActivity = Date.now(); });
+        const result = await run(identity, mode, task, session, controller.signal, () => { job.lastActivity = Date.now(); }, id);
         if (result.ok && job.tracking && authorized(identity)) {
           job.evidence = finishTracking(initialReceipt, job.tracking, result.reads);
         }

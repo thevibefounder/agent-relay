@@ -87,6 +87,9 @@ def registration(a):
     env.update(PATH='/usr/bin:/bin:/usr/sbin:/sbin', LANG='en_US.UTF-8',
                AGENT_RELAY_CONFIG=str(policy), AGENT_RELAY_DEPTH='0', AGENT_ROUTER_DEPTH='0')
     args = ['--host', a.host, '--project', a.project] + (['--with-grok'] if a.with_grok else [])
+    if a.bind_claude_worker:
+        require(project.get('stepledger_cli') and any(x['target'] == 'claude' for x in project['agents']))
+        args.append('--bind-claude-worker')
     spec = dict(version='0.7.0', files=files, env=env, args=args, node=a.node, parent=a.parent,
                 bridge=str(BRIDGE), config=hashlib.sha256(raw).hexdigest(), server=str(SERVER))
     packed = json.dumps(spec, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
@@ -143,6 +146,7 @@ def main():
     parser.add_argument('--host', choices=['codex'], required=True)
     parser.add_argument('--project', required=True)
     parser.add_argument('--with-grok', action='store_true')
+    parser.add_argument('--bind-claude-worker', action='store_true')
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--print-pin', action='store_true')
     mode.add_argument('--pin')

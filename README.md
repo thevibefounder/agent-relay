@@ -277,6 +277,16 @@ For an edit job, Relay persists its terminal receipt before releasing the checko
 
 If Relay has a start record and cannot confirm the outcome, the new client sees `unknown`. The original worker might still be running. Check its records before taking further action. Reading a receipt never restarts work. After a completed, session-bound job with `can_continue: true`, one explicit `continue_from` request may claim the next turn. Competing clients can inspect the winning job by its ID. Claims survive restarts and have no automatic expiry. Each later follow-up uses the most recent completed job ID. Starting without `continue_from` creates a separate job. Receipts from before recovery was enabled are available only through their original connection.
 
+### Track the Claude worker in StepLedger
+
+For a read-only macOS project with a direct Claude agent and a private StepLedger CLI supporting `bind-worker` (tested with 0.3.0), add `--bind-claude-worker` to the launcher options **before** computing the pin. Keep it in the installed argument list. For a standalone server, append it to the existing `--host codex --project ID` registration. The option applies to Claude reviews and their follow-ups. It leaves edit jobs and other providers unchanged.
+
+Relay saves the started event and checks the login first. A separate worker process then registers its own identity against that exact event before receiving the prompt and replacing itself with Claude. The worker keeps its PID. An ambiguous registration can be retried once by the same process. Refusal prevents dispatch. The binding handshake has a 70-second startup limit. Other providers retain the 30-second startup limit where applicable.
+
+Run `stepledger --project /absolute/project handoff --run JOB_ID` to check the worker. A live observation includes startup. If the worker disappears, inspect the original receipt before considering further work. Neither observation establishes completion. Retrieving a result never starts a replacement worker.
+
+Keep the runtime and CLI dependencies in trusted, private, versioned directories. Shared mode checks executable paths and digests on each bind attempt and again before executing Claude. These checks cannot prevent a same-user replacement between checking and opening a file or verify every imported dependency. Changing runtime files or the flag requires a new pin. Roll back an idle registration by restoring its previous command with the binding flag and keeping its policy and ledger intact.
+
 ### Recover an occupied continuation claim
 
 1. Save the winning child job ID from the “Continuation already claimed” message. In a fresh client on the same Relay registration, call `get_result` with that ID and the exact project root. Use `stepledger --project /absolute/project --json history --run CHILD_ID` to inspect the checkpoint history. Both reads are safe to repeat.

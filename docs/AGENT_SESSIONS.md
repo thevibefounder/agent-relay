@@ -94,3 +94,9 @@
 - Repair round 1 (AR006C proposal, AR006E apply). Shared mode is decided before stock selection. A malformed or duplicate --shared flag, or a stray RELAY_SCOPE or RELAY_LEASE, fails closed and never falls back to stock. Shared policy must be canonical. Its exact hashed bytes are authoritative, and both the schema parse and the loaded config must equal the raw JSON. Defaults, normalization, non-canonical roots and StepLedger paths are rejected. Each admission revalidates the pinned policy after the peer check and before the ACK. A job that is not ephemeral and has no StepLedger stays with its originating channel (jobs.mjs:30). Tests cover a real direct bridge control handshake followed by stale-policy denial, near-miss shared flags, and three provider launches in total. Tags: isolation, policy, recovery, tests.
 
 - AR006D (Claude, read-only, head 360b7ba): proposed a shared StepLedger CLI getter guarded by verifyRegistration, a 4s admission deadline checked before ACK with SIGKILL-bounded peer checks, and a test that established clients share the broker PID.
+
+## 2026-12-16 — Codex Engineer and Docs Lead — Shared Claude worker tracking
+
+- AR-DEC-008, AR-PLAN-008 and AR-SPR-008. Local compatibility build on d9b0607 incorporates the 2a72997 worker binding for opted-in Claude reviews. The bridge and worker have different PIDs. Only the worker registers with StepLedger.
+- Shared registration pins the option, checks both executables for each bind attempt and verifies the policy again before authorizing prompt delivery. The README covers handoff and rollback. The CLI rebuild is in scope only as deterministic output identical to the extension CLI.
+- A disposable crash test with the real ledger and a synthetic worker returned the same unknown outcome to two readers with one dispatch. Author handoff 2/3 pending frozen review and QA. Tags: recovery, privacy, testing.

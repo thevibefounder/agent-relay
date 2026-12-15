@@ -20077,7 +20077,10 @@ function runProcess(binary, args, cwd, options = {}) {
     }, timeoutMilliseconds);
     timeoutTimer.unref?.();
     if (awaitingStartup) {
-      startupTimer = setTimeout(() => terminate(new Error("Provider did not confirm startup within 30 seconds.")), 3e4);
+      const deadline = options.startupTimeoutMilliseconds ?? 3e4;
+      startupTimer = setTimeout(() => terminate(new Error(
+        "Provider did not confirm startup within " + deadline / 1e3 + " seconds."
+      )), deadline);
       startupTimer.unref?.();
     } else if (stdinText === void 0) child.stdin.end();
     else child.stdin.end(stdinText, "utf8");
