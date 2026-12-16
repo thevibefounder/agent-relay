@@ -91,6 +91,18 @@ def test(folder, processes):
     # Socket mode must come from bind under umask 0177. A post-listen chmod reopens the 0700 window.
     assert 'chmodSync(endpoint' not in server.read_text()
     shutil.copyfile(ROUTER / 'shared/launch.py', launcher)
+    # This hook exists only in the disposable launcher. Compute its pin afterwards.
+    hook = '    os.execve(BRIDGE,'
+    source = launcher.read_text()
+    assert source.count(hook) == 1
+    launcher.write_text(source.replace(hook, """    if os.getenv('TEST_PAUSE'):
+        import time
+        (HERE / 'waiting').touch()
+        deadline = time.monotonic() + 25
+        while not (HERE / 'proceed').exists():
+            require(time.monotonic() < deadline)
+            time.sleep(.05)
+""" + hook))
     # Test-only bridge reports the PID of its established broker peer on stderr.
     source = (ROUTER / 'shared/bridge.c').read_text()
     hook = 'int fd = attach(argv[1]);'
@@ -276,6 +288,13 @@ print(json.dumps(dict(schema_version=1, project=sys.argv[2], created=True,
     invalid = [str(NODE) if v == PARENT else v for v in args]
     invalid_key = sp.check_output([*invalid, '--print-pin'], env=env, text=True).strip()
     denied(start(override=[*invalid, '--pin', invalid_key]))
+    admission = directory / 'admission'
+    assert stat.S_IMODE(admission.stat().st_mode) == 0o600
+    admission.chmod(0o644)
+    try:
+        denied(start())
+    finally:
+        admission.chmod(0o600)
     directory.chmod(0o755)
     denied(start())
     directory.chmod(0o700)
@@ -329,6 +348,19 @@ print(json.dumps(dict(schema_version=1, project=sys.argv[2], created=True,
     policy.write_bytes(policy_bytes)
     close(hello(start(direct, [bridge, directory])))
     assert server_pid(endpoint) == broker
+    # Stall a real adapter launch after lease selection but before exec. The last
+    # connected client exits, and the old idle deadline passes in that gap.
+    marker = shared / 'waiting'
+    pending = start(dict(env, TEST_PAUSE='1'))
+    eventually(marker.exists)
+    close(fourth)
+    time.sleep(16)
+    (shared / 'proceed').touch()
+    hello(pending)
+    assert peer_pid(pending) == broker
+    fourth = pending
+    print('Passed registration overlapping idle retirement', flush=True)
+
     # Pinned bytes changed under a connected client, then restored.
     for file in (policy, mock, server):
         old = file.read_bytes()

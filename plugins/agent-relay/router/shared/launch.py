@@ -11,6 +11,7 @@ import socket
 import stat
 import subprocess
 import sys
+import time
 
 HERE = Path(__file__).resolve().parent
 SOCKET_ROOT = Path('/private/tmp') / ('relay-' + str(os.getuid()))
@@ -116,6 +117,17 @@ def start(a, key, packed, spec):
     directory = SOCKET_ROOT / key[:40]
     directory.mkdir(mode=0o700, exist_ok=True)
     private(directory.lstat(), stat.S_ISDIR, 0o700)
+    admission = os.open(directory / 'admission', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    private(os.fstat(admission), stat.S_ISREG)
+    require(os.fstat(admission).st_nlink == 1)
+    for _ in range(100):  # Bounded 2s. A retiring broker holds LOCK_EX only briefly.
+        try:
+            fcntl.flock(admission, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            time.sleep(0.02)
+    else:
+        raise RuntimeError('admission busy')
     lock = os.open(directory / 'lease', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     private(os.fstat(lock), stat.S_ISREG)
     require(os.fstat(lock).st_nlink == 1)
@@ -136,6 +148,8 @@ def start(a, key, packed, spec):
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL)
     os.close(lock)
+    # The bridge keeps LOCK_SH until it exits. Popen close_fds kept it from the broker.
+    os.set_inheritable(admission, True)
     os.execve(BRIDGE, [str(BRIDGE), str(directory)], spec['env'])
 
 

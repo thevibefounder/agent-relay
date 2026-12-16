@@ -109,3 +109,7 @@
 ## 2026-12-16 — Claude repair and Codex verification — Private review recovery
 
 - AR010C proposed status-only storage and recovery for every review carrying an app fact. AR010E applied the repair at 30e0efe. Two disposable clients reproduced the earlier full-answer recovery with StepLedger and a non-ephemeral Claude review. The regression checks the original answer, a minimized new receipt, an unchanged simulated older receipt and a refused continuation.
+
+## 2026-12-16 — Claude repair and Codex verification — Idle handoff
+
+- A disposable launcher paused between lease selection and connection lost its broker when the last client exited. AR011C proposed guarding that interval and AR011E applied the repair at 063e6c9. The regression holds an arriving client across the idle deadline, checks the original broker accepts it, then checks retirement, restart and recovery.

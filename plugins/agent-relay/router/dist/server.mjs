@@ -12,6 +12,7 @@ import { execFileSync } from "node:child_process";
 import { performance } from "node:perf_hooks";
 import {
   closeSync,
+  constants,
   fstatSync,
   lstatSync,
   openSync,
@@ -25778,9 +25779,9 @@ var require_codegen = /* @__PURE__ */ __commonJSMin(((exports) => {
       const rhs = this.rhs === void 0 ? "" : ` = ${this.rhs}`;
       return `${varKind} ${this.name}${rhs};` + _n;
     }
-    optimizeNames(names, constants4) {
+    optimizeNames(names, constants5) {
       if (!names[this.name.str]) return;
-      if (this.rhs) this.rhs = optimizeExpr(this.rhs, names, constants4);
+      if (this.rhs) this.rhs = optimizeExpr(this.rhs, names, constants5);
       return this;
     }
     get names() {
@@ -25797,9 +25798,9 @@ var require_codegen = /* @__PURE__ */ __commonJSMin(((exports) => {
     render({ _n }) {
       return `${this.lhs} = ${this.rhs};` + _n;
     }
-    optimizeNames(names, constants4) {
+    optimizeNames(names, constants5) {
       if (this.lhs instanceof code_1.Name && !names[this.lhs.str] && !this.sideEffects) return;
-      this.rhs = optimizeExpr(this.rhs, names, constants4);
+      this.rhs = optimizeExpr(this.rhs, names, constants5);
       return this;
     }
     get names() {
@@ -25858,8 +25859,8 @@ var require_codegen = /* @__PURE__ */ __commonJSMin(((exports) => {
     optimizeNodes() {
       return `${this.code}` ? this : void 0;
     }
-    optimizeNames(names, constants4) {
-      this.code = optimizeExpr(this.code, names, constants4);
+    optimizeNames(names, constants5) {
+      this.code = optimizeExpr(this.code, names, constants5);
       return this;
     }
     get names() {
@@ -25885,12 +25886,12 @@ var require_codegen = /* @__PURE__ */ __commonJSMin(((exports) => {
       }
       return nodes.length > 0 ? this : void 0;
     }
-    optimizeNames(names, constants4) {
+    optimizeNames(names, constants5) {
       const { nodes } = this;
       let i = nodes.length;
       while (i--) {
         const n = nodes[i];
-        if (n.optimizeNames(names, constants4)) continue;
+        if (n.optimizeNames(names, constants5)) continue;
         subtractNames(names, n.names);
         nodes.splice(i, 1);
       }
@@ -25937,11 +25938,11 @@ var require_codegen = /* @__PURE__ */ __commonJSMin(((exports) => {
       if (cond === false || !this.nodes.length) return void 0;
       return this;
     }
-    optimizeNames(names, constants4) {
+    optimizeNames(names, constants5) {
       var _a3;
-      this.else = (_a3 = this.else) === null || _a3 === void 0 ? void 0 : _a3.optimizeNames(names, constants4);
-      if (!(super.optimizeNames(names, constants4) || this.else)) return;
-      this.condition = optimizeExpr(this.condition, names, constants4);
+      this.else = (_a3 = this.else) === null || _a3 === void 0 ? void 0 : _a3.optimizeNames(names, constants5);
+      if (!(super.optimizeNames(names, constants5) || this.else)) return;
+      this.condition = optimizeExpr(this.condition, names, constants5);
       return this;
     }
     get names() {
@@ -25963,9 +25964,9 @@ var require_codegen = /* @__PURE__ */ __commonJSMin(((exports) => {
     render(opts) {
       return `for(${this.iteration})` + super.render(opts);
     }
-    optimizeNames(names, constants4) {
-      if (!super.optimizeNames(names, constants4)) return;
-      this.iteration = optimizeExpr(this.iteration, names, constants4);
+    optimizeNames(names, constants5) {
+      if (!super.optimizeNames(names, constants5)) return;
+      this.iteration = optimizeExpr(this.iteration, names, constants5);
       return this;
     }
     get names() {
@@ -26000,9 +26001,9 @@ var require_codegen = /* @__PURE__ */ __commonJSMin(((exports) => {
     render(opts) {
       return `for(${this.varKind} ${this.name} ${this.loop} ${this.iterable})` + super.render(opts);
     }
-    optimizeNames(names, constants4) {
-      if (!super.optimizeNames(names, constants4)) return;
-      this.iterable = optimizeExpr(this.iterable, names, constants4);
+    optimizeNames(names, constants5) {
+      if (!super.optimizeNames(names, constants5)) return;
+      this.iterable = optimizeExpr(this.iterable, names, constants5);
       return this;
     }
     get names() {
@@ -26041,11 +26042,11 @@ var require_codegen = /* @__PURE__ */ __commonJSMin(((exports) => {
       (_b = this.finally) === null || _b === void 0 || _b.optimizeNodes();
       return this;
     }
-    optimizeNames(names, constants4) {
+    optimizeNames(names, constants5) {
       var _a3, _b;
-      super.optimizeNames(names, constants4);
-      (_a3 = this.catch) === null || _a3 === void 0 || _a3.optimizeNames(names, constants4);
-      (_b = this.finally) === null || _b === void 0 || _b.optimizeNames(names, constants4);
+      super.optimizeNames(names, constants5);
+      (_a3 = this.catch) === null || _a3 === void 0 || _a3.optimizeNames(names, constants5);
+      (_b = this.finally) === null || _b === void 0 || _b.optimizeNames(names, constants5);
       return this;
     }
     get names() {
@@ -26294,7 +26295,7 @@ var require_codegen = /* @__PURE__ */ __commonJSMin(((exports) => {
   function addExprNames(names, from) {
     return from instanceof code_1._CodeOrName ? addNames(names, from.names) : names;
   }
-  function optimizeExpr(expr, names, constants4) {
+  function optimizeExpr(expr, names, constants5) {
     if (expr instanceof code_1.Name) return replaceName(expr);
     if (!canOptimize(expr)) return expr;
     return new code_1._Code(expr._items.reduce((items, c) => {
@@ -26304,13 +26305,13 @@ var require_codegen = /* @__PURE__ */ __commonJSMin(((exports) => {
       return items;
     }, []));
     function replaceName(n) {
-      const c = constants4[n.str];
+      const c = constants5[n.str];
       if (c === void 0 || names[n.str] !== 1) return n;
       delete names[n.str];
       return c;
     }
     function canOptimize(e) {
-      return e instanceof code_1._Code && e._items.some((c) => c instanceof code_1.Name && names[c.str] === 1 && constants4[c.str] !== void 0);
+      return e instanceof code_1._Code && e._items.some((c) => c instanceof code_1.Name && names[c.str] === 1 && constants5[c.str] !== void 0);
     }
   }
   function subtractNames(names, from) {
@@ -34606,10 +34607,28 @@ function share(scope2, openChannel2) {
   let timer;
   function idle() {
     if (channels || retiring) return;
-    timer = setTimeout(() => {
-      retiring = true;
-      listener.close();
-    }, 15e3);
+    timer = setTimeout(retire, 15e3);
+  }
+  function retire() {
+    let fd;
+    try {
+      const st = privateEntry(join(dir, "admission"), 384);
+      fd = openSync(join(dir, "admission"), constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      const held = fstatSync(fd);
+      requireMatch(held.isFile() && held.dev === st.dev && held.ino === st.ino);
+      execFileSync(
+        "/usr/bin/python3",
+        ["-I", "-B", "-S", "-c", "import fcntl;fcntl.flock(0,fcntl.LOCK_EX|fcntl.LOCK_NB)"],
+        { stdio: [fd, "ignore", "ignore"], env: {}, timeout: 1e3, killSignal: "SIGKILL" }
+      );
+    } catch {
+      if (fd !== void 0) closeSync(fd);
+      return idle();
+    }
+    retiring = true;
+    listener.close();
+    closeSync(Number(process.env.RELAY_LEASE));
+    closeSync(fd);
   }
   const listener = createServer({ pauseOnConnect: true }, (socket) => {
     socket.on("error", () => socket.destroy());
@@ -34941,7 +34960,7 @@ async function verifyClaudeLogin(binary, cwd, options) {
 // src/server.mjs
 import { createHash as createHash7 } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { readFileSync as readFileSync7, accessSync, chmodSync as chmodSync2, constants as constants3, mkdtempSync as mkdtempSync2, rmSync as rmSync2, writeFileSync as writeFileSync6 } from "node:fs";
+import { readFileSync as readFileSync7, accessSync, chmodSync as chmodSync2, constants as constants4, mkdtempSync as mkdtempSync2, rmSync as rmSync2, writeFileSync as writeFileSync6 } from "node:fs";
 import { homedir as homedir2, tmpdir as tmpdir3 } from "node:os";
 import { delimiter, isAbsolute as isAbsolute4, join as join8, resolve as resolve2 } from "node:path";
 
@@ -35384,7 +35403,7 @@ function parseReview(stdout, expectedSession, model, cwd) {
 import { createHash as createHash3, randomUUID as randomUUID2 } from "node:crypto";
 import {
   closeSync as closeSync2,
-  constants,
+  constants as constants2,
   fstatSync as fstatSync2,
   linkSync as linkSync2,
   lstatSync as lstatSync4,
@@ -35452,7 +35471,7 @@ function connections(log) {
 }
 function localFact(grant) {
   if (!isAbsolute2(grant.file) || realpathSync4.native(grant.file) !== grant.file) throw new Error("Invalid fact file.");
-  const fd = openSync2(grant.file, constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | (constants.O_NONBLOCK || 0));
+  const fd = openSync2(grant.file, constants2.O_RDONLY | (constants2.O_NOFOLLOW || 0) | (constants2.O_NONBLOCK || 0));
   try {
     const st = fstatSync2(fd);
     if (!st.isFile() || st.size > 65536) throw new Error("Invalid fact file.");
@@ -35510,7 +35529,7 @@ function providerEnvironment(env, depth) {
 import { createHash as createHash4, randomUUID as randomUUID3 } from "node:crypto";
 import {
   closeSync as closeSync3,
-  constants as constants2,
+  constants as constants3,
   fstatSync as fstatSync3,
   fsyncSync,
   linkSync as linkSync3,
@@ -35543,7 +35562,7 @@ function jobStore(configDirectory, projectId, root, host) {
   }
   function read(id, suffix) {
     checkDirectory();
-    const fd = openSync3(file2(id, suffix), constants2.O_RDONLY | (constants2.O_NONBLOCK || 0) | (constants2.O_NOFOLLOW || 0));
+    const fd = openSync3(file2(id, suffix), constants3.O_RDONLY | (constants3.O_NONBLOCK || 0) | (constants3.O_NOFOLLOW || 0));
     try {
       const stat = fstatSync3(fd);
       checkPrivate(stat);
@@ -36682,7 +36701,7 @@ function resolveExecutable(envName, candidates) {
       continue;
     }
     try {
-      accessSync(candidate, constants3.X_OK);
+      accessSync(candidate, constants4.X_OK);
       return candidate;
     } catch {
     }
@@ -36695,7 +36714,7 @@ function findOnPath(command) {
     for (const suffix of suffixes) {
       const candidate = join8(directory, `${command}${suffix}`);
       try {
-        accessSync(candidate, constants3.X_OK);
+        accessSync(candidate, constants4.X_OK);
         return candidate;
       } catch {
       }
@@ -36706,14 +36725,14 @@ function findOnPath(command) {
 function agentExecutable(name, config2 = {}) {
   const configured = config2.cli_paths?.[name];
   if (selection.projectId && configured) {
-    accessSync(configured, constants3.X_OK);
+    accessSync(configured, constants4.X_OK);
     return configured;
   }
   if (name === "antigravity") {
     const found = findOnPath("agy");
     if (found && isAbsolute4(found)) return found;
     const installed = join8(homedir2(), ".local", "bin", "agy");
-    accessSync(installed, constants3.X_OK);
+    accessSync(installed, constants4.X_OK);
     return installed;
   }
   if (name === "claude") {

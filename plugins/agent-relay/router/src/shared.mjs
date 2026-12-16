@@ -4,7 +4,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { performance } from "node:perf_hooks";
 import {
-  closeSync, fstatSync, lstatSync, openSync, readFileSync,
+  closeSync, constants, fstatSync, lstatSync, openSync, readFileSync,
   readSync, realpathSync, statSync
 } from "node:fs";
 import { join } from "node:path";
@@ -119,10 +119,26 @@ export function share(scope, openChannel) {
   let timer;
   function idle() {
     if (channels || retiring) return;
-    timer = setTimeout(() => {
-      retiring = true;
-      listener.close();
-    }, 15000);
+    timer = setTimeout(retire, 15000);
+  }
+  // Retire only under LOCK_EX on admission. The flock stays on this fd after the helper exits.
+  function retire() {
+    let fd;
+    try {
+      const st = privateEntry(join(dir, "admission"), 0o600);
+      fd = openSync(join(dir, "admission"), constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      const held = fstatSync(fd);
+      requireMatch(held.isFile() && held.dev === st.dev && held.ino === st.ino);
+      execFileSync("/usr/bin/python3", ["-I", "-B", "-S", "-c", "import fcntl;fcntl.flock(0,fcntl.LOCK_EX|fcntl.LOCK_NB)"],
+        { stdio: [fd, "ignore", "ignore"], env: {}, timeout: 1000, killSignal: "SIGKILL" });
+    } catch {
+      if (fd !== undefined) closeSync(fd);
+      return idle();
+    }
+    retiring = true;
+    listener.close();
+    closeSync(Number(process.env.RELAY_LEASE));
+    closeSync(fd);
   }
   const listener = createServer({ pauseOnConnect: true }, socket => {
     socket.on("error", () => socket.destroy());
