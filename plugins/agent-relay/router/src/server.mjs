@@ -305,7 +305,7 @@ function registerJobTools(server, jobs, check) {
         }
         return jobs.start({ identity, mode: input.mode, task, previousId: input.continue_from, inputs: input.inputs });
       }],
-    ["get_result", "Get the status or result of a job. Use wait_seconds to wait up to 30 seconds. After reconnecting, supply expected_project_root and the job ID to recover an ephemeral Claude or Codex review or a StepLedger receipt. Ephemeral Claude reviews with app facts recover status only. Polling does not start a new task.",
+    ["get_result", "Get the status or result of a job. Use wait_seconds to wait up to 30 seconds. After reconnecting, supply expected_project_root and the job ID to recover an ephemeral Claude or Codex review or a StepLedger receipt. Reviews with app facts recover status only. Polling does not start a new task.",
       z.object({ job_id: jobId, expected_project_root: z.string().optional(), wait_seconds: z.number().int().min(0).max(30).default(0) }).strict(),
       (input, signal) => jobs.result(input.job_id, input.wait_seconds, signal, id => {
         let loaded, project, saved;
@@ -318,11 +318,12 @@ function registerJobTools(server, jobs, check) {
         } catch { throw new Error(POLICY_DENIED); }
         if (!saved.binding.ephemeral) {
           if (!project.stepledger_cli) throw new Error(POLICY_DENIED);
+          if (saved.binding.appFact) return statusOnly(saved.receipt);
           return saved.receipt;
         }
         const identity = { ...saved.binding, projectId: project.id, host: selection.host };
         if (!authorizedReview(identity)) throw new Error(POLICY_DENIED);
-        if (identity.target === "claude" && identity.appFact) return statusOnly(saved.receipt);
+        if (identity.appFact) return statusOnly(saved.receipt);
         if (["unknown", "cancelled", "cancelling"].includes(saved.receipt.status)) return statusOnly(saved.receipt);
         const answer = identity.target === "codex"
           ? withFreshness(saved.receipt, saved.tracking, saved.evidence) : saved.receipt;

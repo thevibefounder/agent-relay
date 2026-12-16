@@ -104,7 +104,11 @@ def test(folder, processes):
 case "$*" in
  *"auth status"*) echo '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}'; exit;;
 esac
-/bin/cat >/dev/null
+if /usr/bin/grep -q 'Approved project fact'; then
+  echo fact >> calls
+  echo '{"result":"approved-echo:csv","is_error":false,"session_id":"private-test"}'
+  exit 0
+fi
 echo call >> calls
 while [ ! -e finish ]; do /bin/sleep 0.05; done
 echo '{"result":"synthetic verdict","is_error":false}'
@@ -345,6 +349,51 @@ print(json.dumps(dict(schema_version=1, project=sys.argv[2], created=True,
     close(stock)
     assert len(calls.read_text().splitlines()) == 3
     print('Passed pin drift, idle retirement, restart and stock rollback', flush=True)
+
+    # A non-ephemeral answer may echo the approved fact. Keep it on its own channel.
+    decisions = folder / 'decisions.json'
+    decisions.write_text(json.dumps(dict(format='csv')))
+    for action in (['connect', 'notes', '--file', decisions, '--fact', 'format', '--values', 'csv,json'],
+                   ['share', 'notes', '--to', 'fake']):
+        sp.check_output([NODE, ROUTER / 'dist/relay.mjs', 'connections', *action,
+                         '--project', 'sample', '--config', tracked], env=tracking, cwd=folder)
+    tracked_args = [*args, '--pin', plain_key]
+    owner, reader = [hello(start(tracking, tracked_args)) for _ in range(2)]
+    private = call(owner, 'ask_agent', agent='claude', task='Review format', ephemeral=False,
+                   expected_project_root=str(project), app_fact=dict(app='notes', fact='format'))
+    jid = private['structuredContent']['job_id']
+    original = call(owner, 'get_result', job_id=jid, expected_project_root=str(project),
+                    wait_seconds=8)['structuredContent']
+    assert original['status'] == 'completed' and original['answer'] == 'approved-echo:csv'
+    assert not original['can_continue']
+    close(owner)
+    result, = tracked.parent.glob('jobs-*/' + jid + '.result.json')
+    assert not {'answer', 'stderr', 'session_id'} & json.loads(result.read_text()).keys()
+
+    def status_only():
+        recovered = get(reader, jid)['structuredContent']
+        assert recovered['status'] == 'completed' and recovered['job_id'] == jid
+        assert recovered['can_continue'] is False
+        assert recovered.keys() <= {'job_id', 'status', 'started_at', 'last_activity_at', 'elapsed_ms', 'can_continue'}
+
+    status_only()
+    # Simulate a full pre-upgrade receipt in this disposable store. Recovery must leave it intact.
+    legacy = json.dumps(original)
+    result.write_text(legacy)
+    status_only()
+    assert result.read_text() == legacy
+    assert call(reader, 'ask_agent', agent='claude', task='Again', continue_from=jid,
+                expected_project_root=str(project)).get('isError')
+    # Older ephemeral receipts must also suppress the answer after authorization.
+    start_record = result.with_name(jid + '.start.json')
+    binding = json.loads(start_record.read_text())
+    assert binding['binding']['appFact'] is True
+    binding['binding']['ephemeral'] = True
+    start_record.write_text(json.dumps(binding))
+    status_only()
+    close(reader)
+    assert len(calls.read_text().splitlines()) == 4
+    print('Passed private app answer isolation for new and legacy StepLedger receipts', flush=True)
 
 if __name__ == '__main__':
     processes = []

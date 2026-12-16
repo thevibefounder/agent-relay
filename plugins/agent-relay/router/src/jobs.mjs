@@ -160,8 +160,8 @@ export function createJobs(run, authorized) {
           job.finalizing = false;
           try {
             const receipt = snapshot(job);
-            // A Claude answer may quote an app fact. Only its status survives reconnect.
-            if (identity.target === "claude" && identity.ephemeral && identity.appFact) {
+            // Any answer may quote an app fact. For every target and ephemeral flag, only its status survives reconnect.
+            if (identity.appFact) {
               store.finish({ job_id: id, project_root: identity.root, status: receipt.status,
                 can_continue: false, started_at: receipt.started_at, finished_at: receipt.last_activity_at });
             } else {

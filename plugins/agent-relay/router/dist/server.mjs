@@ -36172,7 +36172,7 @@ function createJobs(run, authorized) {
           job.finalizing = false;
           try {
             const receipt = snapshot(job);
-            if (identity.target === "claude" && identity.ephemeral && identity.appFact) {
+            if (identity.appFact) {
               store.finish({
                 job_id: id,
                 project_root: identity.root,
@@ -36533,7 +36533,7 @@ function registerJobTools(server, jobs, check2) {
     ],
     [
       "get_result",
-      "Get the status or result of a job. Use wait_seconds to wait up to 30 seconds. After reconnecting, supply expected_project_root and the job ID to recover an ephemeral Claude or Codex review or a StepLedger receipt. Ephemeral Claude reviews with app facts recover status only. Polling does not start a new task.",
+      "Get the status or result of a job. Use wait_seconds to wait up to 30 seconds. After reconnecting, supply expected_project_root and the job ID to recover an ephemeral Claude or Codex review or a StepLedger receipt. Reviews with app facts recover status only. Polling does not start a new task.",
       external_exports.object({ job_id: jobId, expected_project_root: external_exports.string().optional(), wait_seconds: external_exports.number().int().min(0).max(30).default(0) }).strict(),
       (input2, signal) => jobs.result(input2.job_id, input2.wait_seconds, signal, (id) => {
         let loaded, project, saved;
@@ -36547,11 +36547,12 @@ function registerJobTools(server, jobs, check2) {
         }
         if (!saved.binding.ephemeral) {
           if (!project.stepledger_cli) throw new Error(POLICY_DENIED);
+          if (saved.binding.appFact) return statusOnly(saved.receipt);
           return saved.receipt;
         }
         const identity = { ...saved.binding, projectId: project.id, host: selection.host };
         if (!authorizedReview(identity)) throw new Error(POLICY_DENIED);
-        if (identity.target === "claude" && identity.appFact) return statusOnly(saved.receipt);
+        if (identity.appFact) return statusOnly(saved.receipt);
         if (["unknown", "cancelled", "cancelling"].includes(saved.receipt.status)) return statusOnly(saved.receipt);
         const answer = identity.target === "codex" ? withFreshness(saved.receipt, saved.tracking, saved.evidence) : saved.receipt;
         if (!authorizedReview(identity)) throw new Error(POLICY_DENIED);

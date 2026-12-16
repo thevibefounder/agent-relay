@@ -105,3 +105,7 @@
 ## 2026-12-16 — Claude repair and Codex verification — Socket creation
 
 - AR009C proposed the socket repair after independent release QA. AR009E applied the complete source and regression hunks at 9068934. The broker must create the socket with mode 0600 before a client can observe it. A failed start must leave a socket that the existing exclusive lease holder can safely recover. No change to the bridge, launcher or live registrations.
+
+## 2026-12-16 — Claude repair and Codex verification — Private review recovery
+
+- AR010C proposed status-only storage and recovery for every review carrying an app fact. AR010E applied the repair at 30e0efe. Two disposable clients reproduced the earlier full-answer recovery with StepLedger and a non-ephemeral Claude review. The regression checks the original answer, a minimized new receipt, an unchanged simulated older receipt and a refused continuation.
