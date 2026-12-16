@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 
+import { sharedScope, share } from "./shared.mjs";
 import { detectRelayAncestor } from "./ancestry.mjs";
 import { directClaudeEnvironment, verifyClaudeLogin } from "./claude-login.mjs";
 import { createHash } from "node:crypto";
-import { accessSync, chmodSync, constants, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
+import { readFileSync, accessSync, chmodSync, constants, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { McpServer } from "@modelcontextprotocol/server";
@@ -17,6 +19,7 @@ import {
   canonicalFuturePath,
   describeProjects,
   loadConfig,
+  parseConfig,
   resolveDelegation
 } from "./config.mjs";
 import { reviewWithAntigravity } from "./antigravity.mjs";
@@ -26,9 +29,10 @@ import { connectionStore, handoffActive, readGrantedFact } from "./connections.m
 import { providerEnvironment } from "./provider-env.mjs";
 import { jobStore } from "./job-store.mjs";
 import { observeRead, validateInputs, withFreshness } from "./input-freshness.mjs";
+import { runBoundClaude } from "./stepledger.mjs";
 import { createJobs, lockCheckout, POLICY_DENIED, statusOnly } from "./jobs.mjs";
 
-const VERSION = "0.6.0";
+const VERSION = "0.7.0";
 const DEFAULT_TIMEOUT_SECONDS = 50;
 const MAX_TIMEOUT_SECONDS = 55;
 const MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
@@ -42,8 +46,8 @@ const CONFIG_PATH = canonicalFuturePath(resolve(
 ));
 const HAS_RELAY_ANCESTOR = detectRelayAncestor();
 
+const scope = sharedScope(VERSION, process.argv.slice(2), CONFIG_PATH);
 const selection = readSelection(process.argv.slice(2));
-const jobs = createJobs(runJob, authorizedReview);
 const jobId = z.uuid();
 
 const toolInput = z.object({
@@ -66,7 +70,7 @@ const toolInput = z.object({
 // Monitor fatal exits without changing Node's exception or exit behavior.
 process.once("uncaughtExceptionMonitor", () => terminateActiveRuns("Agent Relay crashed.", true));
 process.once("exit", () => terminateActiveRuns("Agent Relay exited.", true));
-process.stdin.once("close", () => terminateActiveRuns("Agent Relay input closed."));
+if (!scope) process.stdin.once("close", () => terminateActiveRuns("Agent Relay input closed."));
 for (const [signal, exitCode] of [["SIGTERM", 143], ["SIGINT", 130]]) {
   process.once(signal, () => {
     terminateActiveRuns(`Agent Relay received ${signal}.`, true);
@@ -113,7 +117,56 @@ const agentDefinitions = {
   }
 };
 
-serveStdio(() => {
+function readPolicy() {
+  if (!scope) return loadConfig(CONFIG_PATH);
+  // Check the canonical path and permissions, then make the exact hashed
+  // bytes authoritative. Both parses must equal the unnormalized raw JSON.
+  const loaded = loadConfig(CONFIG_PATH);
+  const bytes = readFileSync(CONFIG_PATH);
+  if (createHash("sha256").update(bytes).digest("hex") !== scope.spec.config) throw new Error(POLICY_DENIED);
+  const source = bytes.toString("utf8");
+  const pinned = parseConfig(source);
+  if (!isDeepStrictEqual(pinned, JSON.parse(source)) || !isDeepStrictEqual(loaded.config, pinned)) throw new Error(POLICY_DENIED);
+  return { ...loaded, config: pinned };
+}
+
+function verifyRegistration() {
+  if (!scope) return;
+  scope.verify();
+  const { config } = readPolicy();
+  const [project] = config.projects;
+  if (config.projects.length !== 1 || !selection.projectId || selection.host !== "codex" ||
+      (selection.bindClaude && (!project.stepledger_cli || !scope.spec.files[project.stepledger_cli] ||
+        !project.agents.some(a => a.target === "claude"))) ||
+      project.coordinator !== selection.host || selection.projectId !== project.id ||
+      project.agents.some(a => a.can_write || !["claude", "grok"].includes(a.target) || !selection.targets.includes(a.target) || !scope.spec.files[config.cli_paths[a.target]]) ||
+      ROUTER_DEPTH !== 0 || HAS_RELAY_ANCESTOR) throw new Error(POLICY_DENIED);
+}
+
+function openChannel() {
+  // Shared admission revalidates pinned policy bytes after checkPeer, before ACK.
+  verifyRegistration();
+  const jobs = createJobs(runJob, authorizedReview);
+  let closed = false;
+  const check = () => {
+    if (closed) throw new Error(POLICY_DENIED);
+    verifyRegistration();
+  };
+  return {
+    factory: () => makeServer(jobs, check),
+    stop() { closed = true; },
+    drain: jobs.drain
+  };
+}
+
+if (scope) {
+  verifyRegistration();
+  share(scope, openChannel);
+} else {
+  serveStdio(openChannel().factory);
+}
+
+function makeServer(jobs, check) {
   const server = new McpServer(
     { name: selection.serverName, version: VERSION },
     { capabilities: { tools: {} } }
@@ -128,6 +181,7 @@ serveStdio(() => {
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false }
     },
     async () => {
+      check();
       const loaded = loadConfiguration();
       const agents = selection.targets.map((name) => describeAgent(name, loaded));
       const configuration = describeConfiguration(loaded);
@@ -142,7 +196,7 @@ serveStdio(() => {
   );
 
   if (selection.projectId) {
-    registerJobTools(server);
+    registerJobTools(server, jobs, check);
     return server;
   }
 
@@ -177,9 +231,9 @@ serveStdio(() => {
   }
 
   return server;
-});
+}
 
-function registerJobTools(server) {
+function registerJobTools(server, jobs, check) {
   const tools = [
     ["ask_agent", "Start a task in the connected project. Use edit mode only when the user requests edits. Use get_result with the returned job ID until the job finishes.",
       z.object({
@@ -200,7 +254,7 @@ function registerJobTools(server) {
       (input) => {
         guardAgainstLoops();
         let loaded;
-        try { loaded = loadConfig(CONFIG_PATH); }
+        try { loaded = readPolicy(); }
         catch (error) { throw input.inputs !== undefined ? new Error(POLICY_DENIED) : error; }
         const project = loaded.config.projects.find(({ id }) => id === selection.projectId);
         if (input.inputs !== undefined && (!project || input.expected_project_root !== project.root ||
@@ -235,16 +289,28 @@ function registerJobTools(server) {
           if (!identity.trackInputs) throw new Error("Inputs require a fresh ephemeral Codex review without app facts.");
           validateInputs(input.inputs);
         }
+        if (selection.bindClaude && input.agent === "claude" && input.mode === "review") {
+          if (!identity.stepLedgerCli) throw new Error("Worker binding requires a StepLedger CLI.");
+          identity.bindClaude = true;
+        }
         identity.host = selection.host;
         identity.appFact = input.app_fact;
+        if (scope && identity.stepLedgerCli) {
+          const cli = identity.stepLedgerCli;
+          Object.defineProperty(identity, "stepLedgerCli", { enumerable: true, configurable: false, get() {
+            verifyRegistration();
+            if (!scope.spec.files[cli]) throw new Error(POLICY_DENIED);
+            return cli;
+          } });
+        }
         return jobs.start({ identity, mode: input.mode, task, previousId: input.continue_from, inputs: input.inputs });
       }],
-    ["get_result", "Get the status or result of a job. Use wait_seconds to wait up to 30 seconds. After reconnecting, supply expected_project_root and the job ID to recover an ephemeral Claude or Codex review or a StepLedger receipt. Ephemeral Claude reviews with app facts recover status only. Polling does not start a new task.",
+    ["get_result", "Get the status or result of a job. Use wait_seconds to wait up to 30 seconds. After reconnecting, supply expected_project_root and the job ID to recover an ephemeral Claude or Codex review or a StepLedger receipt. Reviews with app facts recover status only. Polling does not start a new task.",
       z.object({ job_id: jobId, expected_project_root: z.string().optional(), wait_seconds: z.number().int().min(0).max(30).default(0) }).strict(),
       (input, signal) => jobs.result(input.job_id, input.wait_seconds, signal, id => {
         let loaded, project, saved;
         try {
-          loaded = loadConfig(CONFIG_PATH);
+          loaded = readPolicy();
           project = loaded.config.projects.find(p => p.id === selection.projectId);
           if (!project || input.expected_project_root !== project.root ||
               (project.coordinator && project.coordinator !== selection.host)) throw new Error();
@@ -252,11 +318,12 @@ function registerJobTools(server) {
         } catch { throw new Error(POLICY_DENIED); }
         if (!saved.binding.ephemeral) {
           if (!project.stepledger_cli) throw new Error(POLICY_DENIED);
+          if (saved.binding.appFact) return statusOnly(saved.receipt);
           return saved.receipt;
         }
         const identity = { ...saved.binding, projectId: project.id, host: selection.host };
         if (!authorizedReview(identity)) throw new Error(POLICY_DENIED);
-        if (identity.target === "claude" && identity.appFact) return statusOnly(saved.receipt);
+        if (identity.appFact) return statusOnly(saved.receipt);
         if (["unknown", "cancelled", "cancelling"].includes(saved.receipt.status)) return statusOnly(saved.receipt);
         const answer = identity.target === "codex"
           ? withFreshness(saved.receipt, saved.tracking, saved.evidence) : saved.receipt;
@@ -269,7 +336,10 @@ function registerJobTools(server) {
   for (const [name, description, inputSchema, handle] of tools) {
     server.registerTool(name, { description, inputSchema }, async (input, context) => {
       try {
+        check();
+        if (scope && input.mode === "edit") throw new Error(POLICY_DENIED);
         const receipt = await handle(input, context.mcpReq.signal);
+        if (scope && name === "get_result") check();
         return { content: [{ type: "text", text: JSON.stringify(receipt) }], structuredContent: receipt };
       } catch (error) {
         return toolError(input.agent, error, input);
@@ -280,7 +350,7 @@ function registerJobTools(server) {
 
 function authorizedReview(identity) {
   try {
-    const project = loadConfig(CONFIG_PATH).config.projects.find(p => p.id === selection.projectId);
+    const project = readPolicy().config.projects.find(p => p.id === selection.projectId);
     if (!["codex", "claude"].includes(identity.target)) return false;
     if (identity.target === "claude" && identity.authMethod !== "claude.ai") return false;
     if (identity.handoff && !handoffActive(connectionStore(CONFIG_PATH, project), identity.handoff)) return false;
@@ -293,10 +363,11 @@ function authorizedReview(identity) {
   } catch { return false; }
 }
 
-async function runJob(identity, mode, task, session, signal, onActivity) {
+async function runJob(identity, mode, task, session, signal, onActivity, ledgerJobId) {
+  verifyRegistration();
   if (session) assertSessionBinding(identity.sessionsDirectory, session, identity);
   const input = {
-    project_id: identity.projectId, agent_id: identity.agentId, prompt: task,
+    project_id: identity.projectId, agent_id: identity.agentId, prompt: task, ledgerJobId,
     allow_edits: mode === "edit", timeout_seconds: 30 * 60, session_id: session, job: true, reportInterruption: Boolean(identity.stepLedgerCli), onActivity
   };
   return agentDefinitions[identity.target].run(input, signal, identity);
@@ -329,6 +400,11 @@ function readSelection(args) {
   const targetIndex = args.indexOf("--target");
   const targetsIndex = args.indexOf("--targets");
   const projectId = readProjectPin(args);
+  const binding = args.filter(arg => arg.startsWith("--bind-claude"));
+  const bindClaude = binding.length > 0;
+  if (bindClaude && (binding.length !== 1 || binding[0] !== "--bind-claude-worker" || !projectId || hostIndex < 0)) {
+    throw new Error("Worker binding requires one project registration and one exact flag.");
+  }
   const supplied = [hostIndex, targetIndex, targetsIndex].filter((index) => index >= 0);
   if (supplied.length !== 1) usageAndExit();
 
@@ -340,6 +416,7 @@ function readSelection(args) {
         ?.agents.some((agent) => agent.target === "antigravity")) providers.push("antigravity");
     return {
       host,
+      bindClaude,
       projectId,
       targets: providers.filter((name) => name !== host),
       serverName: `agent-relay-${host}`
@@ -572,9 +649,13 @@ async function runClaude(input, signal, jobIdentity) {
     options.env = directClaudeEnvironment(options.env);
     assertStableWorkingDirectory(identity);
     await verifyClaudeLogin(binary, cwd, { ...options, reportInterruption: false });
+    verifyRegistration();
   }
   assertStableWorkingDirectory(identity);
-  const execution = await runProcess(binary, args, cwd, { ...options, stdinText: delegatedPrompt(identity, input) });
+  const launch = { ...options, stdinText: delegatedPrompt(identity, input) };
+  const execution = identity.bindClaude
+    ? await runBoundClaude(identity, input.ledgerJobId, binary, args, launch, scope?.spec.files, verifyRegistration)
+    : await runProcess(binary, args, cwd, launch);
   const parsed = parseClaudeJson(execution.stdout, direct);
   if (identity.ephemeral) {
     // Claude can still emit a session ID for an unsaved turn. Never bind it.
@@ -607,6 +688,7 @@ async function runGrok(input, signal, jobIdentity) {
     ];
     if (input.session_id) args.push("--resume", input.session_id);
     assertStableWorkingDirectory(identity);
+    verifyRegistration();
     return runProcess(binary, args, cwd, processOptions(input, signal));
   });
   const parsed = parseGrokJson(execution.stdout);
@@ -641,6 +723,7 @@ async function runMuse(input, signal) {
     else args.push("--disable-write", "--disable-shell");
     if (input.session_id) args.push("--session-id", input.session_id);
     assertStableWorkingDirectory(identity);
+    verifyRegistration();
     return runProcess(binary, args, cwd, processOptions(input, signal));
   });
   const parsed = parseMuseJsonl(execution.stdout);
@@ -712,7 +795,7 @@ function guardEditPermission(identity, requested) {
 
 function prepareDelegation(target, input) {
   guardAgainstLoops();
-  const loaded = loadConfig(CONFIG_PATH);
+  const loaded = readPolicy();
   const identity = resolveDelegation(loaded, target, input);
   if (identity.coordinator) throw new Error("Use this project’s coordinator registration and ask_agent.");
   guardEditPermission(identity, input.allow_edits);
@@ -925,7 +1008,7 @@ function stripAnsi(value) {
 
 function loadConfiguration() {
   try {
-    return loadConfig(CONFIG_PATH);
+    return readPolicy();
   } catch (error) {
     return undefined;
   }
@@ -934,7 +1017,7 @@ function loadConfiguration() {
 function describeConfiguration(loaded) {
   let error;
   if (!loaded) {
-    try { loadConfig(CONFIG_PATH); }
+    try { readPolicy(); }
     catch (caught) { error = errorMessage(caught); }
   }
   return {

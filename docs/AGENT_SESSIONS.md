@@ -84,3 +84,32 @@
 - AR-DEC-005, AR-PLAN-005 A1. Packaging follows the reviewed quiet Claude changes in PR #4, tree `f878623846e2a5522b9c1a8b1bc000711ef879c6`. No runtime behavior or workshop installer changes in this packaging step.
 - The preceding review passed independent Claude review, Codex QA and coordinator readback. An ordinary verdict survived restart without a second launch. Private app reviews return status only after restart and omit elapsed time.
 - Release checks compare the generated router against the previous tree with only its version changed. Tags: release, privacy, recovery.
+
+## 2026-12-15 — Codex Engineer and Docs Lead — Shared read-only registrations
+
+- AR-DEC-006, AR-PLAN-006 r4, AR-SPRINT-006. The Coordinator granted the macOS opt-in on the v0.6.0 base. The locked generated output is `router/dist/server.mjs`. The CLI bundle mentioned in the planning notes is a comparison target only and must remain identical.
+- See the README section on sharing a read-only project for installation, boundaries, recovery and rollback. The Python launcher pins the registration and owns broker startup. The compiled adapter carries stdio. The shared server separates MCP sessions and drains accepted jobs after disconnect.
+- The first experiment allowed cancellation by another client with a job ID. Keep job maps per channel, and use only the authorized durable store after reconnect. In native admission, pass a numeric socket descriptor to the peer checker. Passing a stream object to synchronous spawn failed on Node 22.
+- Release QA for 0.7.0 found that the broker created its socket as 0700 under umask 077 and changed it to 0600 only in the listen callback. During that gap, a cold bridge could reject the socket. If the broker crashed in the gap, the launcher would refuse to clear the leftover socket. The broker now binds under umask 0177 and restores the previous umask in `finally`. It serves only if the new socket is already owned by the user with mode 0600. Bridge, lease and stale-cleanup checks are unchanged.
+- Author handoff 2/3. Synthetic acceptance covers simultaneous startup, scoped cancellation and recovery. Independent review, QA, coordinator readback and the single-registration pilot follow the frozen commit. Tags: isolation, privacy, recovery, tests, documentation.
+- Repair round 1 (AR006C proposal, AR006E apply). Shared mode is decided before stock selection. A malformed or duplicate --shared flag, or a stray RELAY_SCOPE or RELAY_LEASE, fails closed and never falls back to stock. Shared policy must be canonical. Its exact hashed bytes are authoritative, and both the schema parse and the loaded config must equal the raw JSON. Defaults, normalization, non-canonical roots and StepLedger paths are rejected. Each admission revalidates the pinned policy after the peer check and before the ACK. A job that is not ephemeral and has no StepLedger stays with its originating channel (jobs.mjs:30). Tests cover a real direct bridge control handshake followed by stale-policy denial, near-miss shared flags, and three provider launches in total. Tags: isolation, policy, recovery, tests.
+
+- AR006D (Claude, read-only, head 360b7ba): proposed a shared StepLedger CLI getter guarded by verifyRegistration, a 4s admission deadline checked before ACK with SIGKILL-bounded peer checks, and a test that established clients share the broker PID.
+
+## 2026-12-16 — Codex Engineer and Docs Lead — Shared Claude worker tracking
+
+- AR-DEC-008, AR-PLAN-008 and AR-SPR-008. Local compatibility build on d9b0607 incorporates the 2a72997 worker binding for opted-in Claude reviews. The bridge and worker have different PIDs. Only the worker registers with StepLedger.
+- Shared registration pins the option, checks both executables for each bind attempt and verifies the policy again before authorizing prompt delivery. The README covers handoff and rollback. The CLI rebuild is in scope only as deterministic output identical to the extension CLI.
+- A disposable crash test with the real ledger and a synthetic worker returned the same unknown outcome to two readers with one dispatch. Author handoff 2/3 pending frozen review and QA. Tags: recovery, privacy, testing.
+
+## 2026-12-16 — Claude repair and Codex verification — Socket creation
+
+- AR009C proposed the socket repair after independent release QA. AR009E applied the complete source and regression hunks at 9068934. The broker must create the socket with mode 0600 before a client can observe it. A failed start must leave a socket that the existing exclusive lease holder can safely recover. No change to the bridge, launcher or live registrations.
+
+## 2026-12-16 — Claude repair and Codex verification — Private review recovery
+
+- AR010C proposed status-only storage and recovery for every review carrying an app fact. AR010E applied the repair at 30e0efe. Two disposable clients reproduced the earlier full-answer recovery with StepLedger and a non-ephemeral Claude review. The regression checks the original answer, a minimized new receipt, an unchanged simulated older receipt and a refused continuation.
+
+## 2026-12-16 — Claude repair and Codex verification — Idle handoff
+
+- A disposable launcher paused between lease selection and connection lost its broker when the last client exited. AR011C proposed guarding that interval and AR011E applied the repair at 063e6c9. The regression holds an arriving client across the idle deadline, checks the original broker accepts it, then checks retirement, restart and recovery.

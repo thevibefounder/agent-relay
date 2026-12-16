@@ -43,7 +43,7 @@ guide is needed.
 
 ## Install from this checkout
 
-The installer above downloads the pinned workshop release. This checkout contains the v0.6.0 source edition. Use the bundled commands below for the features in this checkout. Keep the checkout at a stable path and use a distinct registration name and policy when testing alongside the workshop.
+The installer above downloads the pinned workshop release. This checkout contains the v0.7.0 source edition. Use the bundled commands below for the features in this checkout. Keep the checkout at a stable path and use a distinct registration name and policy when testing alongside the workshop.
 
 From this checkout, run the project setup wizard with Node.js 20 or newer.
 
@@ -68,6 +68,38 @@ codex mcp add agent-relay-sample --env "AGENT_RELAY_CONFIG=$HOME/.agent-relay/pr
 Open a new host session after registration. Each job submitted to a wizard project includes the caller’s canonical checkout path in `expected_project_root`. Relay verifies it against the saved project before launching a worker. Re-running setup displays the saved policy. Claude uses its first-party login, checked at setup and again before each launch. Codex requires a signed-in ChatGPT account and an explicitly selected GPT model via `--codex-model`. Other provider routes need separate qualification. A Gemini MCP host can also serve as coordinator using the emitted stdio registration.
 
 An existing `AGENT_RELAY_PROJECT` or `--project=ID` registration remains project-pinned. With a host registration it exposes the project-bound job tools, not the older `delegate_to_*` tools; reconnect and update callers to `ask_agent` and `get_result`. Conflicting, malformed or duplicate pins fail closed. A target-style registration with a project pin is rejected; migrate it to `--host HOST --project ID` rather than dropping the pin.
+
+## Share a read-only project across Codex sessions on macOS
+
+This optional mode runs one Node broker per exact registration. Each Codex connection still speaks stdio to its own small native adapter. The adapters use a private Unix domain socket under an owner-only directory. There is no TCP service. Keep the ordinary registration for editing, other hosts, and platforms without the required macOS APIs.
+
+### Prepare a registration
+
+Use a stable private installation with Node 22, the Apple command line tools and Python 3.9 or newer. The v2 policy must have one project coordinated by Codex, only read-only Claude or Grok agents, and explicit absolute trusted executable paths in `cli_paths`. Claude requires its direct login binding. Use a canonical, operator-owned policy file with mode 0600 in a directory with mode 0700. Keep executables outside project write access. Use a fresh install directory for a new build. Do not overwrite a running installation.
+
+From the installation root in zsh, set the actual absolute paths. The parent is the Codex executable directly spawning MCP commands. For the desktop this can differ from the application launcher. The Node executable and parent must match the ones used to compute the pin.
+
+```zsh
+router="$PWD/plugins/agent-relay/router"
+policy=/absolute/path/to/policy/config.json
+parent=/absolute/path/to/codex
+node_bin=/absolute/path/to/node
+/usr/bin/cc -O2 -Wall -Werror "$router/shared/bridge.c" -o "$router/shared/bridge"
+chmod 700 "$router/shared/bridge"
+options=(-I -B "$router/shared/launch.py" --node "$node_bin" --parent "$parent" --host codex --project sample)
+# Append --with-grok to options before computing the pin for a Grok policy.
+pin=$(AGENT_RELAY_CONFIG="$policy" /usr/bin/python3 "${options[@]}" --print-pin)
+```
+
+After checking the generated SHA-256, back up the exact registration privately. Switch only an idle registration. Set its command to `/usr/bin/python3` and its argument array to the individual entries of `options` followed by `--pin` and the digest. Preserve the policy environment variable. Keep HOME and any STEPLEDGER_HOME consistent. Use an explicit startup timeout of at least 20 seconds. Verify project discovery and recovery by original job ID and exact root before sending work. A failed check prevents dispatch. Recheck the trusted inputs after an upgrade and rotate the pin deliberately. Never derive it on every connection. A pin binds local paths and bytes, including the provider executables. It cannot establish the account holder or pin a provider's dependencies.
+
+### Operation and rollback
+
+The broker admits at most 32 independent connections, including channels still draining. Each has its own request IDs, job table and cancellation rights. Closing a client stops that client's access. Admitted work can finish even after the last disconnect. Keep the job ID. A different connection can read only the existing durable receipt under the usual recovery rules. While an outcome is unknown, never resubmit automatically. Connection-only receipts and private app answers remain unavailable after disconnect. For a stored review with `app_fact`, recovery returns status only, even when `ephemeral` was set to `false`. Relay also withholds answers in older receipts marked as fact-bearing. It does not erase previously stored files or provider history. Once all channels and their jobs finish, the broker checks for retirement after 15 idle seconds. A launcher connecting at that boundary holds a shared admission lock. Retirement needs the exclusive lock, so it waits for the next idle check. No request is replayed.
+
+The launcher checks ancestry and rejects nested delegation. The bridge and broker check peer identity, and the broker verifies the live bridge and parent paths. This requires macOS peer PID support, process inspection and Node's numeric socket descriptor. The trust boundary is the local operator account. Protect it and the installation against modification. A broker crash can affect every session attached to that registration. Recovery still depends on the durable store.
+
+For rollback, stop sending new jobs, confirm all accepted work has settled, and restore the saved stdio command and arguments for that registration. Allow existing clients to drain. Avoid a global host reload during other work. Keep the old release, policy, receipts and ledger intact. No automatic fallback or retry occurs.
 
 ## Local app permissions
 
@@ -146,7 +178,7 @@ Relay policy contains paths, permissions and the selected model, not credentials
 - `ask_agent` takes an agent, a task and `review` or `edit` mode. Relay supplies
   the configured project folder and the same short scope instruction each time.
 - The call returns a job ID immediately. `get_result` can wait up to 30 seconds
-  per call, while the job can run for up to 30 minutes. Receipts include elapsed time and the last observed worker activity. A quiet CLI can still be working. Keep the initiating CLI
+  per call, while the job can run for up to 30 minutes. Receipts include elapsed time and the last observed worker activity. A quiet CLI can still be working. In ordinary stdio mode, keep the initiating CLI
   connected until the job finishes. Ephemeral reviews and projects with StepLedger enabled save receipts locally. Other receipts live in the connection.
 - Use `continue_from` only with a completed job reporting `can_continue: true` to resume the same agent in the
   same mode. The initiating agent reads results and decides who goes next.
@@ -244,6 +276,16 @@ For jobs started with recovery enabled, a new client on the same host role and p
 For an edit job, Relay persists its terminal receipt before releasing the checkout claim and records the release separately. An unconfirmed receipt save leaves the claim held; a recovered edit result is reported as unknown until its release record is confirmed. An interrupted host can leave a claim behind. Reconcile the original job and worker under a verified maintenance freeze before an operator removes an abandoned claim; do not infer safety from a PID alone.
 
 If Relay has a start record and cannot confirm the outcome, the new client sees `unknown`. The original worker might still be running. Check its records before taking further action. Reading a receipt never restarts work. After a completed, session-bound job with `can_continue: true`, one explicit `continue_from` request may claim the next turn. Competing clients can inspect the winning job by its ID. Claims survive restarts and have no automatic expiry. Each later follow-up uses the most recent completed job ID. Starting without `continue_from` creates a separate job. Receipts from before recovery was enabled are available only through their original connection.
+
+### Track the Claude worker in StepLedger
+
+For a read-only macOS project with a direct Claude agent and a private StepLedger CLI supporting `bind-worker` (tested with 0.3.0), add `--bind-claude-worker` to the launcher options **before** computing the pin. Keep it in the installed argument list. For a standalone server, append it to the existing `--host codex --project ID` registration. The option applies to Claude reviews and their follow-ups. It leaves edit jobs and other providers unchanged.
+
+Relay saves the started event and checks the login first. A separate worker process then registers its own identity against that exact event before receiving the prompt and replacing itself with Claude. The worker keeps its PID. An ambiguous registration can be retried once by the same process. Refusal prevents dispatch. The binding handshake has a 70-second startup limit. Other providers retain the 30-second startup limit where applicable.
+
+Run `stepledger --project /absolute/project handoff --run JOB_ID` to check the worker. A live observation includes startup. If the worker disappears, inspect the original receipt before considering further work. Neither observation establishes completion. Retrieving a result never starts a replacement worker.
+
+Keep the runtime and CLI dependencies in trusted, private, versioned directories. Shared mode checks executable paths and digests on each bind attempt and again before executing Claude. These checks cannot prevent a same-user replacement between checking and opening a file or verify every imported dependency. Changing runtime files or the flag requires a new pin. Roll back an idle registration by restoring its previous command with the binding flag and keeping its policy and ledger intact.
 
 ### Recover an occupied continuation claim
 

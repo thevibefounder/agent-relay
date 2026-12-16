@@ -5,283 +5,24 @@ var __export = (target, all) => {
     __defProp(target, name, { get: all[name], enumerable: true });
 };
 
-// src/ancestry.mjs
+// src/shared.mjs
+import { createServer } from "node:net";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { execFileSync } from "node:child_process";
-function detectRelayAncestor() {
-  if (process.platform === "win32") return false;
-  let pid = process.ppid;
-  for (let depth = 0; depth < 32 && pid > 1; depth += 1) {
-    try {
-      const line = execFileSync("ps", ["-o", "ppid=,command=", "-p", String(pid)], {
-        encoding: "utf8",
-        timeout: 1e3,
-        stdio: ["ignore", "pipe", "ignore"]
-      }).trim();
-      const match = line.match(/^(\d+)\s+([\s\S]+)$/);
-      if (!match) return false;
-      const command = match[2];
-      if (/router[\\/](?:src|dist)[\\/]server\.mjs(?:\s|$)/i.test(command) && /--(?:host|target|targets)(?:\s|=)/.test(command)) {
-        return true;
-      }
-      pid = Number.parseInt(match[1], 10);
-    } catch {
-      return false;
-    }
-  }
-  return false;
-}
-
-// src/process-runner.mjs
-import { spawn, spawnSync } from "node:child_process";
-var activeRuns = /* @__PURE__ */ new Set();
-var shutdownStarted = false;
-function runProcess(binary, args, cwd, options = {}) {
-  const {
-    timeoutMilliseconds,
-    signal,
-    env = process.env,
-    stdinText,
-    validateFirstLine,
-    waitForCleanup = false,
-    maxOutputBytes = 2 * 1024 * 1024
-  } = options;
-  if (shutdownStarted) {
-    return Promise.reject(new Error("Agent Relay is shutting down; new processes are disabled."));
-  }
-  if (signal?.aborted) {
-    return Promise.reject(new Error("Delegated run was cancelled by the host."));
-  }
-  return new Promise((resolvePromise, rejectPromise) => {
-    const detached = process.platform !== "win32";
-    const child = spawn(binary, args, {
-      cwd,
-      env,
-      detached,
-      stdio: ["pipe", "pipe", "pipe"]
-    });
-    const stdout = [];
-    const stderr = [];
-    let awaitingStartup = Boolean(validateFirstLine);
-    let startupTimer;
-    let outputBytes = 0;
-    let settled = false;
-    let terminationError;
-    let exitSignal;
-    let timeoutTimer;
-    let forceKillTimer;
-    let forceSettleTimer;
-    let postExitTimer;
-    let groupCleanupTimer;
-    let inputDelivered = stdinText === void 0;
-    const cleanup = () => {
-      clearTimeout(startupTimer);
-      if (timeoutTimer) clearTimeout(timeoutTimer);
-      if (forceKillTimer && !terminationError) clearTimeout(forceKillTimer);
-      if (forceSettleTimer) clearTimeout(forceSettleTimer);
-      if (postExitTimer) clearTimeout(postExitTimer);
-      signal?.removeEventListener("abort", onAbort);
-      if (!forceKillTimer && !groupCleanupTimer) activeRuns.delete(terminate);
-    };
-    const settle2 = (error62, code = 1) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      child.stdout?.destroy();
-      child.stderr?.destroy();
-      child.stdin?.destroy();
-      if (options.reportInterruption && !awaitingStartup && child.pid && !signal?.aborted && (error62 || exitSignal)) {
-        const interruption = new Error("The worker connection ended without a confirmed outcome.", { cause: error62 });
-        interruption.workerOutcomeUnknown = true;
-        rejectPromise(interruption);
-        return;
-      }
-      if (error62) {
-        rejectPromise(error62);
-        return;
-      }
-      resolvePromise({
-        code,
-        stdout: Buffer.concat(stdout).toString("utf8"),
-        stderr: stripAnsi(Buffer.concat(stderr).toString("utf8"))
-      });
-    };
-    const terminate = (error62, force = false) => {
-      if (force) {
-        if (forceKillTimer) clearTimeout(forceKillTimer);
-        if (forceSettleTimer) clearTimeout(forceSettleTimer);
-        if (groupCleanupTimer) clearTimeout(groupCleanupTimer);
-        forceKillTimer = groupCleanupTimer = void 0;
-        if (processGroupExists(child)) killTree(child, "SIGKILL");
-        activeRuns.delete(terminate);
-        if (settled) return;
-        terminationError ??= error62 instanceof Error ? error62 : new Error(String(error62));
-        forceSettleTimer = setTimeout(() => settle2(terminationError), 100);
-        forceSettleTimer.unref?.();
-        return;
-      }
-      if (settled || terminationError) return;
-      terminationError = error62 instanceof Error ? error62 : new Error(String(error62));
-      killTree(child, "SIGTERM");
-      forceKillTimer = setTimeout(() => {
-        forceKillTimer = void 0;
-        if (processGroupExists(child)) killTree(child, "SIGKILL");
-        if (settled) {
-          activeRuns.delete(terminate);
-          return;
-        }
-        forceSettleTimer = setTimeout(() => settle2(terminationError), 100);
-        forceSettleTimer.unref?.();
-      }, 1e3);
-    };
-    const capture = (target, chunk) => {
-      if (settled || terminationError) return;
-      options.onActivity?.();
-      outputBytes += chunk.length;
-      if (outputBytes > maxOutputBytes) {
-        terminate(new Error(`Delegated output exceeded ${maxOutputBytes} bytes.`));
-        return;
-      }
-      target.push(Buffer.from(chunk));
-    };
-    const onAbort = () => terminate(new Error("Delegated run was cancelled by the host."));
-    activeRuns.add(terminate);
-    signal?.addEventListener("abort", onAbort, { once: true });
-    child.stdout.on("data", (chunk) => {
-      capture(stdout, chunk);
-      if (!awaitingStartup || terminationError || settled) return;
-      if (!chunk.includes(10)) return;
-      try {
-        const startup = Buffer.concat(stdout);
-        validateFirstLine(startup.toString("utf8", 0, startup.indexOf(10)));
-        awaitingStartup = false;
-        clearTimeout(startupTimer);
-        child.stdin.end(stdinText, "utf8");
-      } catch (error62) {
-        terminate(error62);
-      }
-    });
-    child.stdin.once("finish", () => {
-      inputDelivered = true;
-    });
-    child.stdin.on("error", (error62) => terminate(error62));
-    child.stderr.on("data", (chunk) => capture(stderr, chunk));
-    child.once("error", (error62) => settle2(error62));
-    child.once("exit", (code, signalName) => {
-      exitSignal = signalName;
-      if (!inputDelivered && !terminationError) {
-        terminate(new Error("Delegated prompt delivery was not confirmed before worker exit."));
-      }
-      if (terminationError) {
-        if (waitForCleanup && processGroupExists(child)) return;
-        settle2(terminationError, code ?? 1);
-        return;
-      }
-      killTree(child, "SIGTERM");
-      if (processGroupExists(child)) {
-        groupCleanupTimer = setTimeout(() => {
-          groupCleanupTimer = void 0;
-          if (processGroupExists(child)) killTree(child, "SIGKILL");
-          if (waitForCleanup) postExitTimer = setTimeout(() => settle2(terminationError, code ?? 1), 100);
-          else activeRuns.delete(terminate);
-        }, 1e3);
-        if (waitForCleanup) return;
-      }
-      postExitTimer = setTimeout(() => settle2(terminationError, code ?? 1), 100);
-      postExitTimer.unref?.();
-    });
-    child.once("close", (code) => {
-      if (!waitForCleanup || !processGroupExists(child)) settle2(terminationError, code ?? 1);
-    });
-    timeoutTimer = setTimeout(() => {
-      terminate(new Error(`Delegated run exceeded ${Math.ceil(timeoutMilliseconds / 1e3)} seconds.`));
-    }, timeoutMilliseconds);
-    timeoutTimer.unref?.();
-    if (awaitingStartup) {
-      startupTimer = setTimeout(() => terminate(new Error("Provider did not confirm startup within 30 seconds.")), 3e4);
-      startupTimer.unref?.();
-    } else if (stdinText === void 0) child.stdin.end();
-    else child.stdin.end(stdinText, "utf8");
-  });
-}
-function terminateActiveRuns(reason = "Agent Relay is shutting down.", force = true) {
-  shutdownStarted = true;
-  for (const terminate of [...activeRuns]) terminate(new Error(reason), force);
-}
-function processGroupExists(child) {
-  if (!child.pid) return false;
-  if (process.platform === "win32") return true;
-  try {
-    process.kill(-child.pid, 0);
-    return true;
-  } catch (error62) {
-    return error62?.code !== "ESRCH";
-  }
-}
-function killTree(child, signal) {
-  if (!child.pid) return;
-  try {
-    if (process.platform === "win32") {
-      if (signal === "SIGKILL") {
-        spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore" });
-      } else {
-        child.kill(signal);
-      }
-    } else {
-      process.kill(-child.pid, signal);
-    }
-  } catch (error62) {
-    if (error62?.code === "ESRCH") return;
-    try {
-      child.kill(signal);
-    } catch {
-    }
-  }
-}
-function stripAnsi(value) {
-  return String(value).replace(/\u001B\[[0-?]*[ -\/]*[@-~]/g, "");
-}
-
-// src/claude-login.mjs
-function directClaudeEnvironment(env) {
-  const keys = [
-    "HOME",
-    "USER",
-    "LOGNAME",
-    "PATH",
-    "TMPDIR",
-    "LANG",
-    "SystemRoot",
-    "USERPROFILE",
-    "LOCALAPPDATA",
-    "APPDATA",
-    "ANTHROPIC_MODEL",
-    "AGENT_RELAY_DEPTH",
-    "AGENT_ROUTER_DEPTH"
-  ];
-  return Object.fromEntries(keys.filter((key) => env[key] !== void 0).map((key) => [key, env[key]]));
-}
-async function verifyClaudeLogin(binary, cwd, options) {
-  const result = await runProcess(
-    binary,
-    ["--safe-mode", "--setting-sources", "user", "auth", "status", "--json"],
-    cwd,
-    { ...options, timeoutMilliseconds: 8e3, maxOutputBytes: 32768 }
-  );
-  let status;
-  try {
-    status = JSON.parse(result.stdout);
-  } catch {
-  }
-  if (result.code !== 0 || status?.loggedIn !== true || status.authMethod !== "claude.ai" || status.apiProvider !== "firstParty") {
-    throw Error("This route requires a signed-in first-party Claude CLI. Check claude auth status.");
-  }
-}
-
-// src/server.mjs
-import { createHash as createHash6 } from "node:crypto";
-import { accessSync, chmodSync as chmodSync2, constants as constants3, mkdtempSync as mkdtempSync2, rmSync as rmSync2, writeFileSync as writeFileSync6 } from "node:fs";
-import { homedir as homedir2, tmpdir as tmpdir3 } from "node:os";
-import { delimiter, isAbsolute as isAbsolute4, join as join7, resolve as resolve2 } from "node:path";
+import { performance } from "node:perf_hooks";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  readSync,
+  realpathSync,
+  statSync
+} from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 // node_modules/@modelcontextprotocol/server/dist/chunk-Br0eD_fh.mjs
 var __create = Object.create;
@@ -26038,9 +25779,9 @@ var require_codegen = /* @__PURE__ */ __commonJSMin(((exports) => {
       const rhs = this.rhs === void 0 ? "" : ` = ${this.rhs}`;
       return `${varKind} ${this.name}${rhs};` + _n;
     }
-    optimizeNames(names, constants4) {
+    optimizeNames(names, constants5) {
       if (!names[this.name.str]) return;
-      if (this.rhs) this.rhs = optimizeExpr(this.rhs, names, constants4);
+      if (this.rhs) this.rhs = optimizeExpr(this.rhs, names, constants5);
       return this;
     }
     get names() {
@@ -26057,9 +25798,9 @@ var require_codegen = /* @__PURE__ */ __commonJSMin(((exports) => {
     render({ _n }) {
       return `${this.lhs} = ${this.rhs};` + _n;
     }
-    optimizeNames(names, constants4) {
+    optimizeNames(names, constants5) {
       if (this.lhs instanceof code_1.Name && !names[this.lhs.str] && !this.sideEffects) return;
-      this.rhs = optimizeExpr(this.rhs, names, constants4);
+      this.rhs = optimizeExpr(this.rhs, names, constants5);
       return this;
     }
     get names() {
@@ -26118,8 +25859,8 @@ var require_codegen = /* @__PURE__ */ __commonJSMin(((exports) => {
     optimizeNodes() {
       return `${this.code}` ? this : void 0;
     }
-    optimizeNames(names, constants4) {
-      this.code = optimizeExpr(this.code, names, constants4);
+    optimizeNames(names, constants5) {
+      this.code = optimizeExpr(this.code, names, constants5);
       return this;
     }
     get names() {
@@ -26145,12 +25886,12 @@ var require_codegen = /* @__PURE__ */ __commonJSMin(((exports) => {
       }
       return nodes.length > 0 ? this : void 0;
     }
-    optimizeNames(names, constants4) {
+    optimizeNames(names, constants5) {
       const { nodes } = this;
       let i = nodes.length;
       while (i--) {
         const n = nodes[i];
-        if (n.optimizeNames(names, constants4)) continue;
+        if (n.optimizeNames(names, constants5)) continue;
         subtractNames(names, n.names);
         nodes.splice(i, 1);
       }
@@ -26197,11 +25938,11 @@ var require_codegen = /* @__PURE__ */ __commonJSMin(((exports) => {
       if (cond === false || !this.nodes.length) return void 0;
       return this;
     }
-    optimizeNames(names, constants4) {
+    optimizeNames(names, constants5) {
       var _a3;
-      this.else = (_a3 = this.else) === null || _a3 === void 0 ? void 0 : _a3.optimizeNames(names, constants4);
-      if (!(super.optimizeNames(names, constants4) || this.else)) return;
-      this.condition = optimizeExpr(this.condition, names, constants4);
+      this.else = (_a3 = this.else) === null || _a3 === void 0 ? void 0 : _a3.optimizeNames(names, constants5);
+      if (!(super.optimizeNames(names, constants5) || this.else)) return;
+      this.condition = optimizeExpr(this.condition, names, constants5);
       return this;
     }
     get names() {
@@ -26223,9 +25964,9 @@ var require_codegen = /* @__PURE__ */ __commonJSMin(((exports) => {
     render(opts) {
       return `for(${this.iteration})` + super.render(opts);
     }
-    optimizeNames(names, constants4) {
-      if (!super.optimizeNames(names, constants4)) return;
-      this.iteration = optimizeExpr(this.iteration, names, constants4);
+    optimizeNames(names, constants5) {
+      if (!super.optimizeNames(names, constants5)) return;
+      this.iteration = optimizeExpr(this.iteration, names, constants5);
       return this;
     }
     get names() {
@@ -26260,9 +26001,9 @@ var require_codegen = /* @__PURE__ */ __commonJSMin(((exports) => {
     render(opts) {
       return `for(${this.varKind} ${this.name} ${this.loop} ${this.iterable})` + super.render(opts);
     }
-    optimizeNames(names, constants4) {
-      if (!super.optimizeNames(names, constants4)) return;
-      this.iterable = optimizeExpr(this.iterable, names, constants4);
+    optimizeNames(names, constants5) {
+      if (!super.optimizeNames(names, constants5)) return;
+      this.iterable = optimizeExpr(this.iterable, names, constants5);
       return this;
     }
     get names() {
@@ -26301,11 +26042,11 @@ var require_codegen = /* @__PURE__ */ __commonJSMin(((exports) => {
       (_b = this.finally) === null || _b === void 0 || _b.optimizeNodes();
       return this;
     }
-    optimizeNames(names, constants4) {
+    optimizeNames(names, constants5) {
       var _a3, _b;
-      super.optimizeNames(names, constants4);
-      (_a3 = this.catch) === null || _a3 === void 0 || _a3.optimizeNames(names, constants4);
-      (_b = this.finally) === null || _b === void 0 || _b.optimizeNames(names, constants4);
+      super.optimizeNames(names, constants5);
+      (_a3 = this.catch) === null || _a3 === void 0 || _a3.optimizeNames(names, constants5);
+      (_b = this.finally) === null || _b === void 0 || _b.optimizeNames(names, constants5);
       return this;
     }
     get names() {
@@ -26554,7 +26295,7 @@ var require_codegen = /* @__PURE__ */ __commonJSMin(((exports) => {
   function addExprNames(names, from) {
     return from instanceof code_1._CodeOrName ? addNames(names, from.names) : names;
   }
-  function optimizeExpr(expr, names, constants4) {
+  function optimizeExpr(expr, names, constants5) {
     if (expr instanceof code_1.Name) return replaceName(expr);
     if (!canOptimize(expr)) return expr;
     return new code_1._Code(expr._items.reduce((items, c) => {
@@ -26564,13 +26305,13 @@ var require_codegen = /* @__PURE__ */ __commonJSMin(((exports) => {
       return items;
     }, []));
     function replaceName(n) {
-      const c = constants4[n.str];
+      const c = constants5[n.str];
       if (c === void 0 || names[n.str] !== 1) return n;
       delete names[n.str];
       return c;
     }
     function canOptimize(e) {
-      return e instanceof code_1._Code && e._items.some((c) => c instanceof code_1.Name && names[c.str] === 1 && constants4[c.str] !== void 0);
+      return e instanceof code_1._Code && e._items.some((c) => c instanceof code_1.Name && names[c.str] === 1 && constants5[c.str] !== void 0);
     }
   }
   function subtractNames(names, from) {
@@ -34268,9 +34009,6 @@ function unwrapOptionalSchema(schema) {
   return schema.def?.innerType ?? schema;
 }
 
-// node_modules/@modelcontextprotocol/server/dist/index.mjs
-var DEFAULT_MAX_REQUEST_BODY_SIZE = 4 * 1024 * 1024;
-
 // node_modules/@modelcontextprotocol/server/dist/stdio.mjs
 var swallowsErrorsAfterClose = Symbol("swallowsErrorsAfterClose");
 var StdioServerTransport = class {
@@ -34769,10 +34507,470 @@ function toError(value) {
   return value instanceof Error ? value : new Error(String(value));
 }
 
+// src/shared.mjs
+function requireMatch(ok) {
+  if (!ok) throw new Error("Shared Relay registration unavailable.");
+}
+function privateEntry(path, mode, directory = false) {
+  const st = lstatSync(path);
+  requireMatch(st.uid === process.getuid() && (st.mode & 4095) === mode && (directory ? st.isDirectory() : st.isFile() && st.nlink === 1));
+  return st;
+}
+function fileGuard(files) {
+  const generations = /* @__PURE__ */ new Map();
+  return () => {
+    for (const [path, [real, digest2]] of Object.entries(files)) {
+      const st = statSync(path, { bigint: true });
+      requireMatch(realpathSync.native(path) === real && st.isFile() && !(st.mode & 0o022n));
+      const key = [st.dev, st.ino, st.size, st.ctimeNs, st.mtimeNs].join("/");
+      if (generations.has(path)) {
+        requireMatch(generations.get(path) === key);
+        continue;
+      }
+      const hash2 = createHash("sha256");
+      const block = Buffer.allocUnsafe(512 * 1024);
+      const fd = openSync(path, "r");
+      try {
+        let length;
+        while ((length = readSync(fd, block)) > 0) hash2.update(block.subarray(0, length));
+      } finally {
+        closeSync(fd);
+      }
+      requireMatch(hash2.digest("hex") === digest2);
+      generations.set(path, key);
+    }
+  };
+}
+function sharedScope(version2, args, configPath) {
+  const flags = args.filter((arg) => arg.startsWith("--shared"));
+  if (!flags.length) {
+    requireMatch(process.env.RELAY_SCOPE === void 0 && process.env.RELAY_LEASE === void 0);
+    return;
+  }
+  requireMatch(flags.length === 1 && flags[0] === "--shared");
+  const packed = process.env.RELAY_SCOPE;
+  const key = createHash("sha256").update(packed).digest("hex");
+  const spec = JSON.parse(packed);
+  requireMatch(process.platform === "darwin" && spec.version === version2 && spec.server === fileURLToPath(import.meta.url) && spec.env.AGENT_RELAY_CONFIG === configPath && args.at(-2) === "--shared" && args.at(-1) === key && JSON.stringify(spec.args) === JSON.stringify(args.slice(0, -2)));
+  requireMatch(/^[0-9a-f]{64}$/.test(spec.config) && spec.files[spec.node][0] === realpathSync.native(process.execPath) && spec.files[spec.server] && spec.files[spec.bridge] && spec.files[spec.parent]);
+  const base = "/private/tmp/relay-" + process.getuid();
+  const dir = join(base, key.slice(0, 40));
+  const checkFiles = fileGuard(spec.files);
+  const verify = () => {
+    privateEntry(base, 448, true);
+    privateEntry(dir, 448, true);
+    const lease = privateEntry(join(dir, "lease"), 384);
+    const held = fstatSync(Number(process.env.RELAY_LEASE));
+    requireMatch(held.dev === lease.dev && held.ino === lease.ino);
+    requireMatch(process.cwd() === dir && realpathSync.native(configPath) === configPath);
+    privateEntry(configPath, 384);
+    privateEntry(join(configPath, ".."), 448, true);
+    for (const [name, value] of Object.entries(spec.env)) requireMatch(process.env[name] === value);
+    checkFiles();
+  };
+  verify();
+  return { dir, verify, spec };
+}
+function checkPeer(socket, spec, deadline) {
+  const bridge = spec.files[spec.bridge][0];
+  const parent = spec.files[spec.parent][0];
+  const opts = () => {
+    const timeout = Math.min(2e3, Math.floor(deadline - performance.now()) - 100);
+    requireMatch(timeout > 0);
+    return { encoding: "utf8", timeout, killSignal: "SIGKILL", maxBuffer: 65536 };
+  };
+  const fd = socket._handle?.fd;
+  requireMatch(Number.isInteger(fd) && fd > 2);
+  let pid = Number(execFileSync(
+    bridge,
+    ["--accept", bridge, parent],
+    { ...opts(), stdio: [fd, "pipe", "ignore"] }
+  ).trim());
+  requireMatch(Number.isSafeInteger(pid) && pid > 1);
+  for (let i = 0; i < 32 && pid > 1; i++) {
+    const line = execFileSync("/bin/ps", ["-ww", "-p", String(pid), "-o", "ppid=,command="], opts());
+    const match = line.trim().match(/^(\d+)\s+([\s\S]+)$/);
+    requireMatch(match && !/router\/(src|dist)\/server\.mjs(?:\s|$)/.test(match[2]));
+    pid = Number(match[1]);
+  }
+  requireMatch(pid === 1);
+}
+function share(scope2, openChannel2) {
+  const { dir, spec, verify } = scope2;
+  const endpoint = join(dir, "ipc");
+  const file2 = join(dir, "nonce");
+  privateEntry(file2, 384);
+  const nonce = readFileSync(file2);
+  requireMatch(nonce.length === 32);
+  let channels = 0;
+  let retiring = false;
+  let timer;
+  function idle() {
+    if (channels || retiring) return;
+    timer = setTimeout(retire, 15e3);
+  }
+  function retire() {
+    let fd;
+    try {
+      const st = privateEntry(join(dir, "admission"), 384);
+      fd = openSync(join(dir, "admission"), constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      const held = fstatSync(fd);
+      requireMatch(held.isFile() && held.dev === st.dev && held.ino === st.ino);
+      execFileSync(
+        "/usr/bin/python3",
+        ["-I", "-B", "-S", "-c", "import fcntl;fcntl.flock(0,fcntl.LOCK_EX|fcntl.LOCK_NB)"],
+        { stdio: [fd, "ignore", "ignore"], env: {}, timeout: 1e3, killSignal: "SIGKILL" }
+      );
+    } catch {
+      if (fd !== void 0) closeSync(fd);
+      return idle();
+    }
+    retiring = true;
+    listener.close();
+    closeSync(Number(process.env.RELAY_LEASE));
+    closeSync(fd);
+  }
+  const listener = createServer({ pauseOnConnect: true }, (socket) => {
+    socket.on("error", () => socket.destroy());
+    if (retiring || channels >= 32) return socket.destroy();
+    clearTimeout(timer);
+    channels++;
+    let channel;
+    let handle;
+    const deadline = performance.now() + 4e3;
+    const timeout = setTimeout(() => socket.destroy(), 4e3);
+    socket.once("close", async () => {
+      clearTimeout(timeout);
+      channel?.stop();
+      await handle?.close().catch(() => {
+      });
+      await channel?.drain();
+      channels--;
+      idle();
+    });
+    function authenticate() {
+      const token = socket.read(32);
+      if (!token) return;
+      socket.off("readable", authenticate);
+      try {
+        requireMatch(token.length === nonce.length && timingSafeEqual(nonce, token));
+        verify();
+        checkPeer(socket, spec, deadline);
+        clearTimeout(timeout);
+        channel = openChannel2();
+        const transport = new StdioServerTransport(socket, socket, { maxBufferSize: 2 * 1024 * 1024 });
+        handle = serveStdio(channel.factory, { transport, onerror: () => socket.destroy() });
+        requireMatch(performance.now() < deadline);
+        socket.write("+");
+        socket.resume();
+      } catch {
+        socket.destroy();
+      }
+    }
+    socket.on("readable", authenticate);
+  });
+  const mask = process.umask(127);
+  try {
+    listener.listen({ path: endpoint, backlog: 32 }, () => {
+      const st = lstatSync(endpoint);
+      if (st.uid === process.getuid() && st.isSocket() && (st.mode & 4095) === 384) return idle();
+      retiring = true;
+      listener.close();
+    });
+  } finally {
+    process.umask(mask);
+  }
+}
+
+// src/ancestry.mjs
+import { execFileSync as execFileSync2 } from "node:child_process";
+function detectRelayAncestor() {
+  if (process.platform === "win32") return false;
+  let pid = process.ppid;
+  for (let depth = 0; depth < 32 && pid > 1; depth += 1) {
+    try {
+      const line = execFileSync2("ps", ["-o", "ppid=,command=", "-p", String(pid)], {
+        encoding: "utf8",
+        timeout: 1e3,
+        stdio: ["ignore", "pipe", "ignore"]
+      }).trim();
+      const match = line.match(/^(\d+)\s+([\s\S]+)$/);
+      if (!match) return false;
+      const command = match[2];
+      if (/router[\\/](?:src|dist)[\\/]server\.mjs(?:\s|$)/i.test(command) && /--(?:host|target|targets)(?:\s|=)/.test(command)) {
+        return true;
+      }
+      pid = Number.parseInt(match[1], 10);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+// src/process-runner.mjs
+import { spawn, spawnSync } from "node:child_process";
+var activeRuns = /* @__PURE__ */ new Set();
+var shutdownStarted = false;
+function runProcess(binary, args, cwd, options = {}) {
+  const {
+    timeoutMilliseconds,
+    signal,
+    env = process.env,
+    stdinText,
+    validateFirstLine,
+    waitForCleanup = false,
+    maxOutputBytes = 2 * 1024 * 1024
+  } = options;
+  if (shutdownStarted) {
+    return Promise.reject(new Error("Agent Relay is shutting down; new processes are disabled."));
+  }
+  if (signal?.aborted) {
+    return Promise.reject(new Error("Delegated run was cancelled by the host."));
+  }
+  return new Promise((resolvePromise, rejectPromise) => {
+    const detached = process.platform !== "win32";
+    const child = spawn(binary, args, {
+      cwd,
+      env,
+      detached,
+      stdio: ["pipe", "pipe", "pipe"]
+    });
+    const stdout = [];
+    const stderr = [];
+    let awaitingStartup = Boolean(validateFirstLine);
+    let startupTimer;
+    let outputBytes = 0;
+    let settled = false;
+    let terminationError;
+    let exitSignal;
+    let timeoutTimer;
+    let forceKillTimer;
+    let forceSettleTimer;
+    let postExitTimer;
+    let groupCleanupTimer;
+    let inputDelivered = stdinText === void 0;
+    const cleanup = () => {
+      clearTimeout(startupTimer);
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (forceKillTimer && !terminationError) clearTimeout(forceKillTimer);
+      if (forceSettleTimer) clearTimeout(forceSettleTimer);
+      if (postExitTimer) clearTimeout(postExitTimer);
+      signal?.removeEventListener("abort", onAbort);
+      if (!forceKillTimer && !groupCleanupTimer) activeRuns.delete(terminate);
+    };
+    const settle2 = (error62, code = 1) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      child.stdin?.destroy();
+      if (options.reportInterruption && !awaitingStartup && child.pid && !signal?.aborted && (error62 || exitSignal)) {
+        const interruption = new Error("The worker connection ended without a confirmed outcome.", { cause: error62 });
+        interruption.workerOutcomeUnknown = true;
+        rejectPromise(interruption);
+        return;
+      }
+      if (error62) {
+        rejectPromise(error62);
+        return;
+      }
+      resolvePromise({
+        code,
+        stdout: Buffer.concat(stdout).toString("utf8"),
+        stderr: stripAnsi(Buffer.concat(stderr).toString("utf8"))
+      });
+    };
+    const terminate = (error62, force = false) => {
+      if (force) {
+        if (forceKillTimer) clearTimeout(forceKillTimer);
+        if (forceSettleTimer) clearTimeout(forceSettleTimer);
+        if (groupCleanupTimer) clearTimeout(groupCleanupTimer);
+        forceKillTimer = groupCleanupTimer = void 0;
+        if (processGroupExists(child)) killTree(child, "SIGKILL");
+        activeRuns.delete(terminate);
+        if (settled) return;
+        terminationError ??= error62 instanceof Error ? error62 : new Error(String(error62));
+        forceSettleTimer = setTimeout(() => settle2(terminationError), 100);
+        forceSettleTimer.unref?.();
+        return;
+      }
+      if (settled || terminationError) return;
+      terminationError = error62 instanceof Error ? error62 : new Error(String(error62));
+      killTree(child, "SIGTERM");
+      forceKillTimer = setTimeout(() => {
+        forceKillTimer = void 0;
+        if (processGroupExists(child)) killTree(child, "SIGKILL");
+        if (settled) {
+          activeRuns.delete(terminate);
+          return;
+        }
+        forceSettleTimer = setTimeout(() => settle2(terminationError), 100);
+        forceSettleTimer.unref?.();
+      }, 1e3);
+    };
+    const capture = (target, chunk) => {
+      if (settled || terminationError) return;
+      options.onActivity?.();
+      outputBytes += chunk.length;
+      if (outputBytes > maxOutputBytes) {
+        terminate(new Error(`Delegated output exceeded ${maxOutputBytes} bytes.`));
+        return;
+      }
+      target.push(Buffer.from(chunk));
+    };
+    const onAbort = () => terminate(new Error("Delegated run was cancelled by the host."));
+    activeRuns.add(terminate);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    child.stdout.on("data", (chunk) => {
+      capture(stdout, chunk);
+      if (!awaitingStartup || terminationError || settled) return;
+      if (!chunk.includes(10)) return;
+      try {
+        const startup = Buffer.concat(stdout);
+        validateFirstLine(startup.toString("utf8", 0, startup.indexOf(10)));
+        awaitingStartup = false;
+        clearTimeout(startupTimer);
+        child.stdin.end(stdinText, "utf8");
+      } catch (error62) {
+        terminate(error62);
+      }
+    });
+    child.stdin.once("finish", () => {
+      inputDelivered = true;
+    });
+    child.stdin.on("error", (error62) => terminate(error62));
+    child.stderr.on("data", (chunk) => capture(stderr, chunk));
+    child.once("error", (error62) => settle2(error62));
+    child.once("exit", (code, signalName) => {
+      exitSignal = signalName;
+      if (!inputDelivered && !terminationError) {
+        terminate(new Error("Delegated prompt delivery was not confirmed before worker exit."));
+      }
+      if (terminationError) {
+        if (waitForCleanup && processGroupExists(child)) return;
+        settle2(terminationError, code ?? 1);
+        return;
+      }
+      killTree(child, "SIGTERM");
+      if (processGroupExists(child)) {
+        groupCleanupTimer = setTimeout(() => {
+          groupCleanupTimer = void 0;
+          if (processGroupExists(child)) killTree(child, "SIGKILL");
+          if (waitForCleanup) postExitTimer = setTimeout(() => settle2(terminationError, code ?? 1), 100);
+          else activeRuns.delete(terminate);
+        }, 1e3);
+        if (waitForCleanup) return;
+      }
+      postExitTimer = setTimeout(() => settle2(terminationError, code ?? 1), 100);
+      postExitTimer.unref?.();
+    });
+    child.once("close", (code) => {
+      if (!waitForCleanup || !processGroupExists(child)) settle2(terminationError, code ?? 1);
+    });
+    timeoutTimer = setTimeout(() => {
+      terminate(new Error(`Delegated run exceeded ${Math.ceil(timeoutMilliseconds / 1e3)} seconds.`));
+    }, timeoutMilliseconds);
+    timeoutTimer.unref?.();
+    if (awaitingStartup) {
+      const deadline = options.startupTimeoutMilliseconds ?? 3e4;
+      startupTimer = setTimeout(() => terminate(new Error(
+        "Provider did not confirm startup within " + deadline / 1e3 + " seconds."
+      )), deadline);
+      startupTimer.unref?.();
+    } else if (stdinText === void 0) child.stdin.end();
+    else child.stdin.end(stdinText, "utf8");
+  });
+}
+function terminateActiveRuns(reason = "Agent Relay is shutting down.", force = true) {
+  shutdownStarted = true;
+  for (const terminate of [...activeRuns]) terminate(new Error(reason), force);
+}
+function processGroupExists(child) {
+  if (!child.pid) return false;
+  if (process.platform === "win32") return true;
+  try {
+    process.kill(-child.pid, 0);
+    return true;
+  } catch (error62) {
+    return error62?.code !== "ESRCH";
+  }
+}
+function killTree(child, signal) {
+  if (!child.pid) return;
+  try {
+    if (process.platform === "win32") {
+      if (signal === "SIGKILL") {
+        spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore" });
+      } else {
+        child.kill(signal);
+      }
+    } else {
+      process.kill(-child.pid, signal);
+    }
+  } catch (error62) {
+    if (error62?.code === "ESRCH") return;
+    try {
+      child.kill(signal);
+    } catch {
+    }
+  }
+}
+function stripAnsi(value) {
+  return String(value).replace(/\u001B\[[0-?]*[ -\/]*[@-~]/g, "");
+}
+
+// src/claude-login.mjs
+function directClaudeEnvironment(env) {
+  const keys = [
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "PATH",
+    "TMPDIR",
+    "LANG",
+    "SystemRoot",
+    "USERPROFILE",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "ANTHROPIC_MODEL",
+    "AGENT_RELAY_DEPTH",
+    "AGENT_ROUTER_DEPTH"
+  ];
+  return Object.fromEntries(keys.filter((key) => env[key] !== void 0).map((key) => [key, env[key]]));
+}
+async function verifyClaudeLogin(binary, cwd, options) {
+  const result = await runProcess(
+    binary,
+    ["--safe-mode", "--setting-sources", "user", "auth", "status", "--json"],
+    cwd,
+    { ...options, timeoutMilliseconds: 8e3, maxOutputBytes: 32768 }
+  );
+  let status;
+  try {
+    status = JSON.parse(result.stdout);
+  } catch {
+  }
+  if (result.code !== 0 || status?.loggedIn !== true || status.authMethod !== "claude.ai" || status.apiProvider !== "firstParty") {
+    throw Error("This route requires a signed-in first-party Claude CLI. Check claude auth status.");
+  }
+}
+
+// src/server.mjs
+import { createHash as createHash7 } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { readFileSync as readFileSync7, accessSync, chmodSync as chmodSync2, constants as constants4, mkdtempSync as mkdtempSync2, rmSync as rmSync2, writeFileSync as writeFileSync6 } from "node:fs";
+import { homedir as homedir2, tmpdir as tmpdir3 } from "node:os";
+import { delimiter, isAbsolute as isAbsolute4, join as join8, resolve as resolve2 } from "node:path";
+
+// node_modules/@modelcontextprotocol/server/dist/index.mjs
+var DEFAULT_MAX_REQUEST_BODY_SIZE = 4 * 1024 * 1024;
+
 // src/config.mjs
-import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync as lstatSync2, readFileSync as readFileSync2, realpathSync as realpathSync2, statSync as statSync2 } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, parse as parse3, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join as join2, parse as parse3, relative, resolve, sep } from "node:path";
 var AGENT_NAMES = ["claude", "codex", "grok", "muse"];
 var GEMINI_MODEL_PATTERN = /^gemini-[a-z0-9][a-z0-9.-]{0,99}$/;
 var CODEX_MODEL_PATTERN = /^gpt-[a-z0-9][a-z0-9.-]{0,99}$/;
@@ -34812,20 +35010,20 @@ var configSchema = external_exports.object({
 }).strict();
 function loadConfig(configPath) {
   rejectLegacyEnvironmentOverrides();
-  const stats = lstatSync(configPath);
+  const stats = lstatSync2(configPath);
   if (stats.isSymbolicLink()) throw new Error("configuration file must not be a symbolic link");
   if (process.platform !== "win32" && (stats.mode & 18) !== 0) {
     throw new Error("configuration file must not be group- or world-writable");
   }
-  const parsed = parseConfig(readFileSync(configPath, "utf8"));
+  const parsed = parseConfig(readFileSync2(configPath, "utf8"));
   const configDirectoryPath = dirname(configPath);
-  const directoryStats = lstatSync(configDirectoryPath);
+  const directoryStats = lstatSync2(configDirectoryPath);
   if (directoryStats.isSymbolicLink()) throw new Error("configuration directory must not be a symbolic link");
   if (process.platform !== "win32" && (directoryStats.mode & 18) !== 0) {
     throw new Error("configuration directory must not be group- or world-writable");
   }
   const configDirectory = canonicalExistingPath(configDirectoryPath);
-  const sessionsDirectory = join(configDirectory, "sessions");
+  const sessionsDirectory = join2(configDirectory, "sessions");
   const projectIds = /* @__PURE__ */ new Set();
   const roots = [];
   for (const project of parsed.projects) {
@@ -34851,8 +35049,8 @@ function loadConfig(configPath) {
   }
   for (const project of parsed.projects) {
     if (project.stepledger_cli) {
-      const cli = realpathSync.native(project.stepledger_cli);
-      if (!statSync(cli).isFile() || roots.some(({ root }) => containsPath(root, cli))) {
+      const cli = realpathSync2.native(project.stepledger_cli);
+      if (!statSync2(cli).isFile() || roots.some(({ root }) => containsPath(root, cli))) {
         throw new Error("Install StepLedger outside the configured project roots.");
       }
       project.stepledger_cli = cli;
@@ -34883,7 +35081,7 @@ function resolveDelegation(loaded, target, input2) {
     if (!containsPath(currentRoot, cwd)) {
       throw new Error(`subdir escapes project root: ${input2.subdir}`);
     }
-    if (!statSync(cwd).isDirectory()) throw new Error(`subdir is not a directory: ${input2.subdir}`);
+    if (!statSync2(cwd).isDirectory()) throw new Error(`subdir is not a directory: ${input2.subdir}`);
   }
   return {
     projectId: project.id,
@@ -34938,7 +35136,7 @@ function canonicalFuturePath(value) {
     ancestor = parent;
   }
   const canonicalAncestor = existsSync(ancestor) ? canonicalExistingPath(ancestor) : ancestor;
-  return join(canonicalAncestor, ...suffix);
+  return join2(canonicalAncestor, ...suffix);
 }
 function parseConfig(source) {
   let raw;
@@ -34965,8 +35163,8 @@ function rejectLegacyEnvironmentOverrides() {
   }
 }
 function canonicalExistingPath(value) {
-  const path = realpathSync.native(value);
-  if (!statSync(path).isDirectory()) throw new Error(`path is not a directory: ${value}`);
+  const path = realpathSync2.native(value);
+  if (!statSync2(path).isDirectory()) throw new Error(`path is not a directory: ${value}`);
   return path;
 }
 function validateAuthorizedRoot(root, configDirectory, sessionsDirectory) {
@@ -34991,15 +35189,15 @@ function assertUnique(values, value, label2) {
 }
 
 // src/antigravity.mjs
-import { mkdirSync as mkdirSync2, mkdtempSync, realpathSync as realpathSync2, rmSync, writeFileSync as writeFileSync2 } from "node:fs";
+import { mkdirSync as mkdirSync2, mkdtempSync, realpathSync as realpathSync3, rmSync, writeFileSync as writeFileSync2 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join as join3 } from "node:path";
+import { join as join4 } from "node:path";
 
 // src/session-store.mjs
-import { createHash } from "node:crypto";
+import { createHash as createHash2 } from "node:crypto";
 import { randomUUID } from "node:crypto";
-import { chmodSync, linkSync, lstatSync as lstatSync2, mkdirSync, readFileSync as readFileSync2, unlinkSync, writeFileSync } from "node:fs";
-import { join as join2 } from "node:path";
+import { chmodSync, linkSync, lstatSync as lstatSync3, mkdirSync, readFileSync as readFileSync3, unlinkSync, writeFileSync } from "node:fs";
+import { join as join3 } from "node:path";
 function assertSessionBinding(directory, sessionId, identity) {
   validateSessionId(sessionId);
   ensureStore(directory);
@@ -35017,7 +35215,7 @@ function recordSessionBinding(directory, sessionId, identity, { requireNew = fal
   validateSessionId(sessionId);
   ensureStore(directory);
   const path = sessionPath(directory, sessionId);
-  const temporary = join2(directory, `.binding-${process.pid}-${randomUUID()}.tmp`);
+  const temporary = join3(directory, `.binding-${process.pid}-${randomUUID()}.tmp`);
   const binding = {
     version: 2,
     session_id: sessionId,
@@ -35061,19 +35259,19 @@ function ensureStore(directory) {
   }
 }
 function validateStore(directory) {
-  const stats = lstatSync2(directory);
+  const stats = lstatSync3(directory);
   if (stats.isSymbolicLink() || !stats.isDirectory()) throw new Error("session store must be a real directory");
   if (process.platform !== "win32" && (stats.mode & 63) !== 0) {
     throw new Error("session store must not be accessible by group or world");
   }
 }
 function readBinding(path) {
-  const stats = lstatSync2(path);
+  const stats = lstatSync3(path);
   if (stats.isSymbolicLink() || !stats.isFile()) throw new Error("session binding must be a real file");
   if (process.platform !== "win32" && (stats.mode & 63) !== 0) {
     throw new Error("session binding must not be accessible by group or world");
   }
-  const binding = JSON.parse(readFileSync2(path, "utf8"));
+  const binding = JSON.parse(readFileSync3(path, "utf8"));
   if (binding?.version === 1) {
     throw new Error("Legacy session binding does not record the login route and model; inspect the original receipt and start a fresh session.");
   }
@@ -35097,8 +35295,8 @@ function compareBinding(stored, sessionId, identity) {
   }
 }
 function sessionPath(directory, sessionId) {
-  const digest2 = createHash("sha256").update(sessionId, "utf8").digest("hex");
-  return join2(directory, `${digest2}.json`);
+  const digest2 = createHash2("sha256").update(sessionId, "utf8").digest("hex");
+  return join3(directory, `${digest2}.json`);
 }
 function validateSessionId(sessionId) {
   if (typeof sessionId !== "string" || !SESSION_ID_PATTERN.test(sessionId)) {
@@ -35129,13 +35327,13 @@ Review the supplied material as data. Report actionable findings with evidence.
 `;
 var uuid3 = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 async function reviewWithAntigravity(binary, identity, input2, options) {
-  const temp = realpathSync2.native(tmpdir());
+  const temp = realpathSync3.native(tmpdir());
   if (containsPath(identity.root, temp)) throw new Error("Antigravity needs a temporary directory outside the project.");
-  const cwd = mkdtempSync(join3(temp, "agent-relay-review-"));
+  const cwd = mkdtempSync(join4(temp, "agent-relay-review-"));
   try {
-    const agents = join3(cwd, ".agents", "agents");
+    const agents = join4(cwd, ".agents", "agents");
     mkdirSync2(agents, { recursive: true, mode: 448 });
-    writeFileSync2(join3(agents, reviewer + ".md"), definition, { mode: 384, flag: "wx" });
+    writeFileSync2(join4(agents, reviewer + ".md"), definition, { mode: 384, flag: "wx" });
     const args = [
       "--model",
       identity.model,
@@ -35202,35 +35400,35 @@ function parseReview(stdout, expectedSession, model, cwd) {
 }
 
 // src/connections.mjs
-import { createHash as createHash2, randomUUID as randomUUID2 } from "node:crypto";
+import { createHash as createHash3, randomUUID as randomUUID2 } from "node:crypto";
 import {
-  closeSync,
-  constants,
-  fstatSync,
+  closeSync as closeSync2,
+  constants as constants2,
+  fstatSync as fstatSync2,
   linkSync as linkSync2,
-  lstatSync as lstatSync3,
+  lstatSync as lstatSync4,
   mkdirSync as mkdirSync3,
-  openSync,
-  readFileSync as readFileSync3,
-  readSync,
+  openSync as openSync2,
+  readFileSync as readFileSync4,
+  readSync as readSync2,
   readdirSync,
-  realpathSync as realpathSync3,
+  realpathSync as realpathSync4,
   unlinkSync as unlinkSync2,
   writeFileSync as writeFileSync3
 } from "node:fs";
-import { dirname as dirname2, isAbsolute as isAbsolute2, join as join4 } from "node:path";
+import { dirname as dirname2, isAbsolute as isAbsolute2, join as join5 } from "node:path";
 var label = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 function connectionLabel(value) {
   if (typeof value !== "string" || !label.test(value)) throw new Error("Expected a short lowercase identifier.");
   return value;
 }
 function connectionStore(configPath, project) {
-  const key = createHash2("sha256").update(JSON.stringify([configPath, project.id, project.root, project.coordinator])).digest("hex");
-  const dir = join4(dirname2(configPath), "connections-" + key);
+  const key = createHash3("sha256").update(JSON.stringify([configPath, project.id, project.root, project.coordinator])).digest("hex");
+  const dir = join5(dirname2(configPath), "connections-" + key);
   function events() {
     let stat;
     try {
-      stat = lstatSync3(dir);
+      stat = lstatSync4(dir);
     } catch (error62) {
       if (error62.code === "ENOENT") return [];
       throw error62;
@@ -35238,17 +35436,17 @@ function connectionStore(configPath, project) {
     if (!stat.isDirectory() || process.platform !== "win32" && (stat.uid !== process.getuid() || stat.mode & 63)) {
       throw new Error("Connection journal must be a private directory.");
     }
-    return readdirSync(dir).filter((n) => /^\d{12}\.json$/.test(n)).sort().map((name) => JSON.parse(readFileSync3(join4(dir, name), "utf8")));
+    return readdirSync(dir).filter((n) => /^\d{12}\.json$/.test(n)).sort().map((name) => JSON.parse(readFileSync4(join5(dir, name), "utf8")));
   }
   function record2(decide) {
     mkdirSync3(dir, { mode: 448, recursive: true });
     for (let attempt = 0; attempt < 32; attempt++) {
       const log = events();
       const event = { ...decide(log), at: (/* @__PURE__ */ new Date()).toISOString() };
-      const temp = join4(dir, randomUUID2());
+      const temp = join5(dir, randomUUID2());
       writeFileSync3(temp, JSON.stringify(event), { flag: "wx", mode: 384 });
       try {
-        linkSync2(temp, join4(dir, String(log.length + 1).padStart(12, "0") + ".json"));
+        linkSync2(temp, join5(dir, String(log.length + 1).padStart(12, "0") + ".json"));
         return event;
       } catch (e) {
         if (e.code !== "EEXIST") throw e;
@@ -35272,20 +35470,20 @@ function connections(log) {
   return apps;
 }
 function localFact(grant) {
-  if (!isAbsolute2(grant.file) || realpathSync3.native(grant.file) !== grant.file) throw new Error("Invalid fact file.");
-  const fd = openSync(grant.file, constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | (constants.O_NONBLOCK || 0));
+  if (!isAbsolute2(grant.file) || realpathSync4.native(grant.file) !== grant.file) throw new Error("Invalid fact file.");
+  const fd = openSync2(grant.file, constants2.O_RDONLY | (constants2.O_NOFOLLOW || 0) | (constants2.O_NONBLOCK || 0));
   try {
-    const st = fstatSync(fd);
+    const st = fstatSync2(fd);
     if (!st.isFile() || st.size > 65536) throw new Error("Invalid fact file.");
     const data = Buffer.alloc(st.size);
-    if (readSync(fd, data, 0, data.length, 0) !== data.length) throw new Error("Incomplete fact file.");
+    if (readSync2(fd, data, 0, data.length, 0) !== data.length) throw new Error("Incomplete fact file.");
     const facts = JSON.parse(data.toString("utf8"));
     if (!facts || !Object.hasOwn(facts, grant.fact)) throw new Error("Missing fact.");
     const value = facts[grant.fact];
     if (!grant.values.includes(value)) throw new Error("Unapproved value.");
     return value;
   } finally {
-    closeSync(fd);
+    closeSync2(fd);
   }
 }
 function readGrantedFact(store, app, fact, recipient, onGrant) {
@@ -35328,29 +35526,29 @@ function providerEnvironment(env, depth) {
 }
 
 // src/job-store.mjs
-import { createHash as createHash3, randomUUID as randomUUID3 } from "node:crypto";
+import { createHash as createHash4, randomUUID as randomUUID3 } from "node:crypto";
 import {
-  closeSync as closeSync2,
-  constants as constants2,
-  fstatSync as fstatSync2,
+  closeSync as closeSync3,
+  constants as constants3,
+  fstatSync as fstatSync3,
   fsyncSync,
   linkSync as linkSync3,
-  lstatSync as lstatSync4,
+  lstatSync as lstatSync5,
   mkdirSync as mkdirSync4,
-  openSync as openSync2,
-  readFileSync as readFileSync4,
+  openSync as openSync3,
+  readFileSync as readFileSync5,
   unlinkSync as unlinkSync3,
   writeFileSync as writeFileSync4
 } from "node:fs";
-import { join as join5 } from "node:path";
+import { join as join6 } from "node:path";
 var maxRecordBytes = 16 * 1024 * 1024;
 var uuid5 = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 function jobStore(configDirectory, projectId, root, host) {
-  const scope = createHash3("sha256").update(JSON.stringify([projectId, root, host])).digest("hex");
-  const directory = join5(configDirectory, "jobs-" + scope);
+  const scope2 = createHash4("sha256").update(JSON.stringify([projectId, root, host])).digest("hex");
+  const directory = join6(configDirectory, "jobs-" + scope2);
   function file2(id, suffix) {
     if (!uuid5.test(id)) throw new Error("Invalid job ID.");
-    return join5(directory, id + "." + suffix + ".json");
+    return join6(directory, id + "." + suffix + ".json");
   }
   function checkPrivate(stat) {
     if (process.platform !== "win32" && (stat.uid !== process.getuid() || stat.mode & 63)) {
@@ -35358,29 +35556,29 @@ function jobStore(configDirectory, projectId, root, host) {
     }
   }
   function checkDirectory() {
-    const stat = lstatSync4(directory);
+    const stat = lstatSync5(directory);
     checkPrivate(stat);
     if (!stat.isDirectory()) throw new Error("Expected a job recovery directory.");
   }
   function read(id, suffix) {
     checkDirectory();
-    const fd = openSync2(file2(id, suffix), constants2.O_RDONLY | (constants2.O_NONBLOCK || 0) | (constants2.O_NOFOLLOW || 0));
+    const fd = openSync3(file2(id, suffix), constants3.O_RDONLY | (constants3.O_NONBLOCK || 0) | (constants3.O_NOFOLLOW || 0));
     try {
-      const stat = fstatSync2(fd);
+      const stat = fstatSync3(fd);
       checkPrivate(stat);
       if (!stat.isFile() || stat.size > maxRecordBytes) throw new Error("Invalid job recovery record.");
-      return JSON.parse(readFileSync4(fd, "utf8"));
+      return JSON.parse(readFileSync5(fd, "utf8"));
     } finally {
-      closeSync2(fd);
+      closeSync3(fd);
     }
   }
   function syncDirectory(path) {
     if (process.platform === "win32") return;
-    const fd = openSync2(path, "r");
+    const fd = openSync3(path, "r");
     try {
       fsyncSync(fd);
     } finally {
-      closeSync2(fd);
+      closeSync3(fd);
     }
   }
   function publish(id, suffix, value) {
@@ -35393,8 +35591,8 @@ function jobStore(configDirectory, projectId, root, host) {
     const data = JSON.stringify(value);
     if (Buffer.byteLength(data) > maxRecordBytes) throw new Error("Job receipt exceeds recovery storage limit.");
     const path = file2(id, suffix);
-    const tmp = join5(directory, randomUUID3() + ".tmp");
-    const fd = openSync2(tmp, "wx", 384);
+    const tmp = join6(directory, randomUUID3() + ".tmp");
+    const fd = openSync3(tmp, "wx", 384);
     try {
       writeFileSync4(fd, data);
       fsyncSync(fd);
@@ -35402,7 +35600,7 @@ function jobStore(configDirectory, projectId, root, host) {
       syncDirectory(directory);
       syncDirectory(configDirectory);
     } finally {
-      closeSync2(fd);
+      closeSync3(fd);
       unlinkSync3(tmp);
     }
   }
@@ -35471,8 +35669,8 @@ function jobStore(configDirectory, projectId, root, host) {
 
 // src/input-freshness.mjs
 import { spawnSync as spawnSync2 } from "node:child_process";
-import { createHash as createHash4, createHmac, randomBytes } from "node:crypto";
-import { lstatSync as lstatSync5 } from "node:fs";
+import { createHash as createHash5, createHmac, randomBytes } from "node:crypto";
+import { lstatSync as lstatSync6 } from "node:fs";
 var sign = (key, value) => createHmac("sha256", Buffer.from(key, "hex")).update(value).digest("hex");
 var sensitive = /^(?:\.|id_|.*(?:credential|secret|password|token|private[_-]?key)|.*\.(?:key|pem|p12|pfx|jks|kdbx)$)/i;
 var digest = (value) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
@@ -35558,7 +35756,7 @@ function sample(root, entries, key) {
   if (!entries.length) return missing;
   if (process.platform === "win32") return missing;
   try {
-    const stat = lstatSync5(root, { bigint: true });
+    const stat = lstatSync6(root, { bigint: true });
     if (!stat.isDirectory()) return missing;
     const result = spawnSync2("/usr/bin/python3", ["-I", "-S", "-c", reader], {
       cwd: "/",
@@ -35588,7 +35786,7 @@ function observeRead(reads, root, event) {
   if (!reads.has(path) && reads.size >= 16) return;
   const output2 = item.aggregated_output;
   const valid = typeof output2 === "string" && output2.isWellFormed() && !/[\0\uFFFD]/.test(output2) && Buffer.byteLength(output2) <= 1024 * 1024;
-  const hash2 = valid ? createHash4("sha256").update(output2).digest("hex") : null;
+  const hash2 = valid ? createHash5("sha256").update(output2).digest("hex") : null;
   reads.set(path, reads.has(path) && reads.get(path) !== hash2 ? null : hash2);
 }
 function beginTracking(root, inputs = []) {
@@ -35641,11 +35839,6 @@ function withFreshness(receipt, tracking, evidence) {
     return report("uncertain");
   }
 }
-
-// src/jobs.mjs
-import { spawnSync as spawnSync3 } from "node:child_process";
-import { randomUUID as randomUUID4 } from "node:crypto";
-import { dirname as dirname4 } from "node:path";
 
 // src/stepledger.mjs
 import { dirname as dirname3, isAbsolute as isAbsolute3 } from "node:path";
@@ -35705,16 +35898,114 @@ async function writeCheckpoint(identity, jobId2, mode, phase) {
   }
   return { status: "unconfirmed", command, input: input2, code };
 }
+var bindThenExec = String.raw`
+import hashlib, json, os, subprocess, sys
+
+cli, root, job, home, pins, binary, *args = sys.argv[1:]
+pins = json.loads(pins)
+
+def verify():
+    # Shared brokers pin executable bytes. The second bind attempt must not
+    # run a replacement CLI, even after an ambiguous first response.
+    for path, (real, digest) in zip((cli, binary), pins):
+        if os.path.realpath(path) != real or os.stat(path).st_mode & 0o022:
+            sys.exit(1)
+        h = hashlib.sha256()
+        with open(path, "rb") as source:
+            for block in iter(lambda: source.read(524288), b""):
+                h.update(block)
+        if h.hexdigest() != digest:
+            sys.exit(1)
+
+env = {"HOME": os.environ["HOME"], "PATH": "/usr/bin:/bin"}
+if home:
+    env["STEPLEDGER_HOME"] = home
+event = job + "-started"
+cmd = [cli, "--project", root, "--json", "bind-worker", "--run", job, "--event", event]
+for attempt in range(2):
+    try:
+        verify()
+        child = subprocess.Popen(cmd, cwd=os.path.dirname(cli), env=env,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL)
+        with child:
+            data = child.stdout.read(16385)
+            if len(data) > 16384:
+                child.kill()
+                break
+            code = child.wait()
+        if code == 75:
+            continue
+        if code:
+            break
+        reply = json.loads(data.decode("utf-8"))
+        if (type(reply) is dict and type(reply.get("schema_version")) is int
+            and reply["schema_version"] == 1 and reply.get("project") == root
+            and reply.get("event_id") == event and reply.get("run_id") == job
+            and type(reply.get("created")) is bool):
+            print("bound", flush=True)
+            if os.read(0, 1) != b"+" or os.getcwd() != root:
+                sys.exit(1)
+            verify()
+            os.execv(binary, [binary, *args])
+    except (ValueError, RecursionError):
+        continue
+    except OSError:
+        break
+print("failed", flush=True)
+sys.exit(1)
+`;
+async function runBoundClaude(identity, jobId2, binary, args, options, files, verifyRegistration2) {
+  const home = process.env.STEPLEDGER_HOME || "";
+  if (!identity.stepLedgerCli || !jobId2 || identity.cwd !== identity.root || !isAbsolute3(binary) || home && !isAbsolute3(home)) {
+    throw new Error("StepLedger worker registration is not configured for this launch.");
+  }
+  const pins = files ? [files[identity.stepLedgerCli], files[binary]] : [];
+  if (pins.some((pin) => !Array.isArray(pin) || pin.length !== 2)) {
+    throw new Error("Worker executable is not pinned.");
+  }
+  verifyRegistration2?.();
+  const command = [
+    "-I",
+    "-B",
+    "-S",
+    "-c",
+    bindThenExec,
+    identity.stepLedgerCli,
+    identity.root,
+    jobId2,
+    home,
+    JSON.stringify(pins),
+    binary,
+    ...args
+  ];
+  const result = await runProcess("/usr/bin/python3", command, identity.cwd, {
+    ...options,
+    stdinText: "+" + options.stdinText,
+    startupTimeoutMilliseconds: 7e4,
+    validateFirstLine(line) {
+      verifyRegistration2?.();
+      options.signal?.throwIfAborted();
+      if (line !== "bound") throw new Error("StepLedger worker registration failed before dispatch.");
+    }
+  });
+  return { ...result, stdout: result.stdout.slice("bound\n".length) };
+}
+
+// src/jobs.mjs
+import { spawnSync as spawnSync3 } from "node:child_process";
+import { randomUUID as randomUUID4 } from "node:crypto";
+import { dirname as dirname4 } from "node:path";
 
 // src/writer-lock.mjs
-import { createHash as createHash5 } from "node:crypto";
-import { lstatSync as lstatSync6, mkdirSync as mkdirSync5, readFileSync as readFileSync5, realpathSync as realpathSync4, unlinkSync as unlinkSync4, writeFileSync as writeFileSync5 } from "node:fs";
+import { createHash as createHash6 } from "node:crypto";
+import { lstatSync as lstatSync7, mkdirSync as mkdirSync5, readFileSync as readFileSync6, realpathSync as realpathSync5, unlinkSync as unlinkSync4, writeFileSync as writeFileSync5 } from "node:fs";
 import { tmpdir as tmpdir2 } from "node:os";
-import { join as join6 } from "node:path";
+import { join as join7 } from "node:path";
 function lockPath(root) {
   const temporary = process.platform === "win32" ? tmpdir2() : "/tmp";
-  const directory = join6(realpathSync4.native(temporary), `agent-relay-writers-${process.getuid?.() ?? "local"}`);
-  return { directory, path: join6(directory, createHash5("sha256").update(root).digest("hex")) };
+  const directory = join7(realpathSync5.native(temporary), `agent-relay-writers-${process.getuid?.() ?? "local"}`);
+  return { directory, path: join7(directory, createHash6("sha256").update(root).digest("hex")) };
 }
 function lockCheckout(root, jobId2) {
   const { directory, path } = lockPath(root);
@@ -35723,7 +36014,7 @@ function lockCheckout(root, jobId2) {
   } catch (error62) {
     if (error62.code !== "EEXIST") throw error62;
   }
-  const stats = lstatSync6(directory);
+  const stats = lstatSync7(directory);
   if (!stats.isDirectory() || process.platform !== "win32" && ((stats.mode & 63) !== 0 || stats.uid !== process.getuid())) {
     throw new Error("Agent Relay writer lock directory must be private.");
   }
@@ -35734,10 +36025,10 @@ function lockCheckout(root, jobId2) {
     if (error62.code === "EEXIST") throw new Error(`This checkout already has an Agent Relay writer. Lock: ${path}`);
     throw error62;
   }
-  const held = lstatSync6(path);
+  const held = lstatSync7(path);
   return () => {
-    const current = lstatSync6(path);
-    if (!current.isFile() || current.dev !== held.dev || current.ino !== held.ino || readFileSync5(path, "utf8") !== contents) {
+    const current = lstatSync7(path);
+    if (!current.isFile() || current.dev !== held.dev || current.ino !== held.ino || readFileSync6(path, "utf8") !== contents) {
       throw new Error("Writer lock ownership changed; refusing to remove it.");
     }
     unlinkSync4(path);
@@ -35751,9 +36042,9 @@ function statusOnly({ job_id, status, started_at, last_activity_at, elapsed_ms }
   return { job_id, status, started_at, last_activity_at, elapsed_ms, can_continue: false };
 }
 function createJobs(run, authorized) {
-  const jobs2 = /* @__PURE__ */ new Map();
+  const jobs = /* @__PURE__ */ new Map();
   function get(id) {
-    const job = jobs2.get(id);
+    const job = jobs.get(id);
     if (!job) throw new Error("Unknown job ID in this Relay connection.");
     return job;
   }
@@ -35762,7 +36053,7 @@ function createJobs(run, authorized) {
     let session;
     let previous;
     if (previousId) {
-      previous = jobs2.get(previousId);
+      previous = jobs.get(previousId);
       if (!previous && store) {
         const saved = store.recover(previousId);
         previous = { receipt: saved.receipt, identity: saved.binding, finished: true };
@@ -35780,15 +36071,15 @@ function createJobs(run, authorized) {
       }
       session = result2.session_id;
       assertSessionBinding(identity.sessionsDirectory, session, identity);
-      if ([...jobs2.values()].some((job2) => !job2.finished && job2.session === session && job2.identity.target === identity.target)) {
+      if ([...jobs.values()].some((job2) => !job2.finished && job2.session === session && job2.identity.target === identity.target)) {
         throw new Error("This agent session already has a follow-up in progress.");
       }
     }
-    for (const [id2, job2] of jobs2) {
-      if (jobs2.size < MAX_JOBS) break;
-      if (job2.finished && !job2.continuing && job2 !== previous) jobs2.delete(id2);
+    for (const [id2, job2] of jobs) {
+      if (jobs.size < MAX_JOBS) break;
+      if (job2.finished && !job2.continuing && job2 !== previous) jobs.delete(id2);
     }
-    if (jobs2.size >= MAX_JOBS) throw new Error("Too many active jobs in this Relay connection.");
+    if (jobs.size >= MAX_JOBS) throw new Error("Too many active jobs in this Relay connection.");
     const id = randomUUID4();
     const release = mode === "edit" ? lockCheckout(identity.root, id) : void 0;
     const controller = new AbortController();
@@ -35829,7 +36120,7 @@ function createJobs(run, authorized) {
       release?.();
       throw error62;
     }
-    jobs2.set(id, job);
+    jobs.set(id, job);
     if (previous) previous.continuing = true;
     job.done = (async () => {
       let startedCheckpoint = false;
@@ -35845,7 +36136,7 @@ function createJobs(run, authorized) {
         }
         const result2 = await run(identity, mode, task, session, controller.signal, () => {
           job.lastActivity = Date.now();
-        });
+        }, id);
         if (result2.ok && job.tracking && authorized(identity)) {
           job.evidence = finishTracking(initialReceipt, job.tracking, result2.reads);
         }
@@ -35900,7 +36191,7 @@ function createJobs(run, authorized) {
           job.finalizing = false;
           try {
             const receipt = snapshot(job);
-            if (identity.target === "claude" && identity.ephemeral && identity.appFact) {
+            if (identity.appFact) {
               store.finish({
                 job_id: id,
                 project_root: identity.root,
@@ -35959,7 +36250,7 @@ function createJobs(run, authorized) {
     return answer;
   }
   async function result(id, waitSeconds, signal, recover, expectedRoot) {
-    const job = jobs2.get(id);
+    const job = jobs.get(id);
     if (!job) {
       if (recover) return recover(id);
       throw new Error("Unknown job ID in this Relay connection.");
@@ -35988,7 +36279,10 @@ function createJobs(run, authorized) {
     }
     return job.identity.ephemeral ? statusOnly(snapshot(job)) : snapshot(job);
   }
-  return { start, result, cancel };
+  function drain() {
+    return Promise.allSettled([...jobs.values()].map((job) => job.done));
+  }
+  return { start, result, cancel, drain };
 }
 function gitSnapshot(root) {
   const options = {
@@ -36009,7 +36303,7 @@ function gitSnapshot(root) {
 }
 
 // src/server.mjs
-var VERSION = "0.6.0";
+var VERSION = "0.7.0";
 var DEFAULT_TIMEOUT_SECONDS = 50;
 var MAX_TIMEOUT_SECONDS = 55;
 var MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
@@ -36019,11 +36313,11 @@ var ROUTER_DEPTH = Number.parseInt(
   10
 ) || 0;
 var CONFIG_PATH = canonicalFuturePath(resolve2(
-  process.env.AGENT_RELAY_CONFIG ?? join7(homedir2(), ".agent-relay", "config.json")
+  process.env.AGENT_RELAY_CONFIG ?? join8(homedir2(), ".agent-relay", "config.json")
 ));
 var HAS_RELAY_ANCESTOR = detectRelayAncestor();
+var scope = sharedScope(VERSION, process.argv.slice(2), CONFIG_PATH);
 var selection = readSelection(process.argv.slice(2));
-var jobs = createJobs(runJob, authorizedReview);
 var jobId = external_exports.uuid();
 var toolInput = external_exports.object({
   project_id: external_exports.string().regex(ID_PATTERN).describe("Configured project identity. Agent Relay resolves its root; callers cannot provide an absolute working directory."),
@@ -36036,7 +36330,7 @@ var toolInput = external_exports.object({
 }).strict();
 process.once("uncaughtExceptionMonitor", () => terminateActiveRuns("Agent Relay crashed.", true));
 process.once("exit", () => terminateActiveRuns("Agent Relay exited.", true));
-process.stdin.once("close", () => terminateActiveRuns("Agent Relay input closed."));
+if (!scope) process.stdin.once("close", () => terminateActiveRuns("Agent Relay input closed."));
 for (const [signal, exitCode] of [["SIGTERM", 143], ["SIGINT", 130]]) {
   process.once(signal, () => {
     terminateActiveRuns(`Agent Relay received ${signal}.`, true);
@@ -36084,7 +36378,46 @@ var agentDefinitions = {
     run: runMuse
   }
 };
-serveStdio(() => {
+function readPolicy() {
+  if (!scope) return loadConfig(CONFIG_PATH);
+  const loaded = loadConfig(CONFIG_PATH);
+  const bytes = readFileSync7(CONFIG_PATH);
+  if (createHash7("sha256").update(bytes).digest("hex") !== scope.spec.config) throw new Error(POLICY_DENIED);
+  const source = bytes.toString("utf8");
+  const pinned = parseConfig(source);
+  if (!isDeepStrictEqual(pinned, JSON.parse(source)) || !isDeepStrictEqual(loaded.config, pinned)) throw new Error(POLICY_DENIED);
+  return { ...loaded, config: pinned };
+}
+function verifyRegistration() {
+  if (!scope) return;
+  scope.verify();
+  const { config: config2 } = readPolicy();
+  const [project] = config2.projects;
+  if (config2.projects.length !== 1 || !selection.projectId || selection.host !== "codex" || selection.bindClaude && (!project.stepledger_cli || !scope.spec.files[project.stepledger_cli] || !project.agents.some((a) => a.target === "claude")) || project.coordinator !== selection.host || selection.projectId !== project.id || project.agents.some((a) => a.can_write || !["claude", "grok"].includes(a.target) || !selection.targets.includes(a.target) || !scope.spec.files[config2.cli_paths[a.target]]) || ROUTER_DEPTH !== 0 || HAS_RELAY_ANCESTOR) throw new Error(POLICY_DENIED);
+}
+function openChannel() {
+  verifyRegistration();
+  const jobs = createJobs(runJob, authorizedReview);
+  let closed = false;
+  const check2 = () => {
+    if (closed) throw new Error(POLICY_DENIED);
+    verifyRegistration();
+  };
+  return {
+    factory: () => makeServer(jobs, check2),
+    stop() {
+      closed = true;
+    },
+    drain: jobs.drain
+  };
+}
+if (scope) {
+  verifyRegistration();
+  share(scope, openChannel);
+} else {
+  serveStdio(openChannel().factory);
+}
+function makeServer(jobs, check2) {
   const server = new McpServer(
     { name: selection.serverName, version: VERSION },
     { capabilities: { tools: {} } }
@@ -36098,6 +36431,7 @@ serveStdio(() => {
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false }
     },
     async () => {
+      check2();
       const loaded = loadConfiguration();
       const agents = selection.targets.map((name) => describeAgent(name, loaded));
       const configuration = describeConfiguration(loaded);
@@ -36110,7 +36444,7 @@ serveStdio(() => {
     }
   );
   if (selection.projectId) {
-    registerJobTools(server);
+    registerJobTools(server, jobs, check2);
     return server;
   }
   for (const target of selection.targets) {
@@ -36141,8 +36475,8 @@ serveStdio(() => {
     );
   }
   return server;
-});
-function registerJobTools(server) {
+}
+function registerJobTools(server, jobs, check2) {
   const tools = [
     [
       "ask_agent",
@@ -36164,7 +36498,7 @@ function registerJobTools(server) {
         guardAgainstLoops();
         let loaded;
         try {
-          loaded = loadConfig(CONFIG_PATH);
+          loaded = readPolicy();
         } catch (error62) {
           throw input2.inputs !== void 0 ? new Error(POLICY_DENIED) : error62;
         }
@@ -36199,19 +36533,31 @@ function registerJobTools(server) {
           if (!identity.trackInputs) throw new Error("Inputs require a fresh ephemeral Codex review without app facts.");
           validateInputs(input2.inputs);
         }
+        if (selection.bindClaude && input2.agent === "claude" && input2.mode === "review") {
+          if (!identity.stepLedgerCli) throw new Error("Worker binding requires a StepLedger CLI.");
+          identity.bindClaude = true;
+        }
         identity.host = selection.host;
         identity.appFact = input2.app_fact;
+        if (scope && identity.stepLedgerCli) {
+          const cli = identity.stepLedgerCli;
+          Object.defineProperty(identity, "stepLedgerCli", { enumerable: true, configurable: false, get() {
+            verifyRegistration();
+            if (!scope.spec.files[cli]) throw new Error(POLICY_DENIED);
+            return cli;
+          } });
+        }
         return jobs.start({ identity, mode: input2.mode, task, previousId: input2.continue_from, inputs: input2.inputs });
       }
     ],
     [
       "get_result",
-      "Get the status or result of a job. Use wait_seconds to wait up to 30 seconds. After reconnecting, supply expected_project_root and the job ID to recover an ephemeral Claude or Codex review or a StepLedger receipt. Ephemeral Claude reviews with app facts recover status only. Polling does not start a new task.",
+      "Get the status or result of a job. Use wait_seconds to wait up to 30 seconds. After reconnecting, supply expected_project_root and the job ID to recover an ephemeral Claude or Codex review or a StepLedger receipt. Reviews with app facts recover status only. Polling does not start a new task.",
       external_exports.object({ job_id: jobId, expected_project_root: external_exports.string().optional(), wait_seconds: external_exports.number().int().min(0).max(30).default(0) }).strict(),
       (input2, signal) => jobs.result(input2.job_id, input2.wait_seconds, signal, (id) => {
         let loaded, project, saved;
         try {
-          loaded = loadConfig(CONFIG_PATH);
+          loaded = readPolicy();
           project = loaded.config.projects.find((p) => p.id === selection.projectId);
           if (!project || input2.expected_project_root !== project.root || project.coordinator && project.coordinator !== selection.host) throw new Error();
           saved = jobStore(loaded.configDirectory, project.id, project.root, selection.host).recover(id);
@@ -36220,11 +36566,12 @@ function registerJobTools(server) {
         }
         if (!saved.binding.ephemeral) {
           if (!project.stepledger_cli) throw new Error(POLICY_DENIED);
+          if (saved.binding.appFact) return statusOnly(saved.receipt);
           return saved.receipt;
         }
         const identity = { ...saved.binding, projectId: project.id, host: selection.host };
         if (!authorizedReview(identity)) throw new Error(POLICY_DENIED);
-        if (identity.target === "claude" && identity.appFact) return statusOnly(saved.receipt);
+        if (identity.appFact) return statusOnly(saved.receipt);
         if (["unknown", "cancelled", "cancelling"].includes(saved.receipt.status)) return statusOnly(saved.receipt);
         const answer = identity.target === "codex" ? withFreshness(saved.receipt, saved.tracking, saved.evidence) : saved.receipt;
         if (!authorizedReview(identity)) throw new Error(POLICY_DENIED);
@@ -36241,7 +36588,10 @@ function registerJobTools(server) {
   for (const [name, description, inputSchema, handle] of tools) {
     server.registerTool(name, { description, inputSchema }, async (input2, context) => {
       try {
+        check2();
+        if (scope && input2.mode === "edit") throw new Error(POLICY_DENIED);
         const receipt = await handle(input2, context.mcpReq.signal);
+        if (scope && name === "get_result") check2();
         return { content: [{ type: "text", text: JSON.stringify(receipt) }], structuredContent: receipt };
       } catch (error62) {
         return toolError(input2.agent, error62, input2);
@@ -36251,7 +36601,7 @@ function registerJobTools(server) {
 }
 function authorizedReview(identity) {
   try {
-    const project = loadConfig(CONFIG_PATH).config.projects.find((p) => p.id === selection.projectId);
+    const project = readPolicy().config.projects.find((p) => p.id === selection.projectId);
     if (!["codex", "claude"].includes(identity.target)) return false;
     if (identity.target === "claude" && identity.authMethod !== "claude.ai") return false;
     if (identity.handoff && !handoffActive(connectionStore(CONFIG_PATH, project), identity.handoff)) return false;
@@ -36261,12 +36611,14 @@ function authorizedReview(identity) {
     return false;
   }
 }
-async function runJob(identity, mode, task, session, signal, onActivity) {
+async function runJob(identity, mode, task, session, signal, onActivity, ledgerJobId) {
+  verifyRegistration();
   if (session) assertSessionBinding(identity.sessionsDirectory, session, identity);
   const input2 = {
     project_id: identity.projectId,
     agent_id: identity.agentId,
     prompt: task,
+    ledgerJobId,
     allow_edits: mode === "edit",
     timeout_seconds: 30 * 60,
     session_id: session,
@@ -36302,6 +36654,11 @@ function readSelection(args) {
   const targetIndex = args.indexOf("--target");
   const targetsIndex = args.indexOf("--targets");
   const projectId = readProjectPin(args);
+  const binding = args.filter((arg) => arg.startsWith("--bind-claude"));
+  const bindClaude = binding.length > 0;
+  if (bindClaude && (binding.length !== 1 || binding[0] !== "--bind-claude-worker" || !projectId || hostIndex < 0)) {
+    throw new Error("Worker binding requires one project registration and one exact flag.");
+  }
   const supplied = [hostIndex, targetIndex, targetsIndex].filter((index) => index >= 0);
   if (supplied.length !== 1) usageAndExit();
   if (hostIndex >= 0) {
@@ -36311,6 +36668,7 @@ function readSelection(args) {
     if (host !== "gemini" && projectId && loadConfiguration()?.config.projects.find((project) => project.id === projectId)?.agents.some((agent) => agent.target === "antigravity")) providers.push("antigravity");
     return {
       host,
+      bindClaude,
       projectId,
       targets: providers.filter((name) => name !== host),
       serverName: `agent-relay-${host}`
@@ -36343,7 +36701,7 @@ function resolveExecutable(envName, candidates) {
       continue;
     }
     try {
-      accessSync(candidate, constants3.X_OK);
+      accessSync(candidate, constants4.X_OK);
       return candidate;
     } catch {
     }
@@ -36354,9 +36712,9 @@ function findOnPath(command) {
   const suffixes = process.platform === "win32" ? ["", ".exe", ".cmd", ".bat"] : [""];
   for (const directory of (process.env.PATH ?? "").split(delimiter).filter(Boolean)) {
     for (const suffix of suffixes) {
-      const candidate = join7(directory, `${command}${suffix}`);
+      const candidate = join8(directory, `${command}${suffix}`);
       try {
-        accessSync(candidate, constants3.X_OK);
+        accessSync(candidate, constants4.X_OK);
         return candidate;
       } catch {
       }
@@ -36367,14 +36725,14 @@ function findOnPath(command) {
 function agentExecutable(name, config2 = {}) {
   const configured = config2.cli_paths?.[name];
   if (selection.projectId && configured) {
-    accessSync(configured, constants3.X_OK);
+    accessSync(configured, constants4.X_OK);
     return configured;
   }
   if (name === "antigravity") {
     const found = findOnPath("agy");
     if (found && isAbsolute4(found)) return found;
-    const installed = join7(homedir2(), ".local", "bin", "agy");
-    accessSync(installed, constants3.X_OK);
+    const installed = join8(homedir2(), ".local", "bin", "agy");
+    accessSync(installed, constants4.X_OK);
     return installed;
   }
   if (name === "claude") {
@@ -36542,9 +36900,11 @@ async function runClaude(input2, signal, jobIdentity) {
     options.env = directClaudeEnvironment(options.env);
     assertStableWorkingDirectory(identity);
     await verifyClaudeLogin(binary, cwd, { ...options, reportInterruption: false });
+    verifyRegistration();
   }
   assertStableWorkingDirectory(identity);
-  const execution = await runProcess(binary, args, cwd, { ...options, stdinText: delegatedPrompt(identity, input2) });
+  const launch = { ...options, stdinText: delegatedPrompt(identity, input2) };
+  const execution = identity.bindClaude ? await runBoundClaude(identity, input2.ledgerJobId, binary, args, launch, scope?.spec.files, verifyRegistration) : await runProcess(binary, args, cwd, launch);
   const parsed = parseClaudeJson(execution.stdout, direct);
   if (identity.ephemeral) {
     parsed.sessionId = void 0;
@@ -36584,6 +36944,7 @@ async function runGrok(input2, signal, jobIdentity) {
     ];
     if (input2.session_id) args.push("--resume", input2.session_id);
     assertStableWorkingDirectory(identity);
+    verifyRegistration();
     return runProcess(binary, args, cwd, processOptions(input2, signal));
   });
   const parsed = parseGrokJson(execution.stdout);
@@ -36628,6 +36989,7 @@ async function runMuse(input2, signal) {
     else args.push("--disable-write", "--disable-shell");
     if (input2.session_id) args.push("--session-id", input2.session_id);
     assertStableWorkingDirectory(identity);
+    verifyRegistration();
     return runProcess(binary, args, cwd, processOptions(input2, signal));
   });
   const parsed = parseMuseJsonl(execution.stdout);
@@ -36665,7 +37027,7 @@ function buildResult({ identity, execution, parsed, mode, startedAt, input: inpu
     role: identity.role,
     mode,
     project_root: identity.root,
-    project_root_fingerprint: createHash6("sha256").update(identity.root).digest("hex").slice(0, 16),
+    project_root_fingerprint: createHash7("sha256").update(identity.root).digest("hex").slice(0, 16),
     subdir: identity.subdir,
     cwd: identity.cwd,
     write_requested: input2.allow_edits,
@@ -36700,7 +37062,7 @@ function guardEditPermission(identity, requested) {
 }
 function prepareDelegation(target, input2) {
   guardAgainstLoops();
-  const loaded = loadConfig(CONFIG_PATH);
+  const loaded = readPolicy();
   const identity = resolveDelegation(loaded, target, input2);
   if (identity.coordinator) throw new Error("Use this project\u2019s coordinator registration and ask_agent.");
   guardEditPermission(identity, input2.allow_edits);
@@ -36750,9 +37112,9 @@ function processOptions(input2, signal, stdinText) {
   };
 }
 async function withPromptFile(prompt, callback) {
-  const directory = mkdtempSync2(join7(tmpdir3(), "agent-relay-prompt-"));
+  const directory = mkdtempSync2(join8(tmpdir3(), "agent-relay-prompt-"));
   chmodSync2(directory, 448);
-  const path = join7(directory, "prompt.txt");
+  const path = join8(directory, "prompt.txt");
   writeFileSync6(path, prompt, { mode: 384, flag: "wx" });
   try {
     return await callback(path);
@@ -36894,7 +37256,7 @@ function stripAnsi2(value) {
 }
 function loadConfiguration() {
   try {
-    return loadConfig(CONFIG_PATH);
+    return readPolicy();
   } catch (error62) {
     return void 0;
   }
@@ -36903,7 +37265,7 @@ function describeConfiguration(loaded) {
   let error62;
   if (!loaded) {
     try {
-      loadConfig(CONFIG_PATH);
+      readPolicy();
     } catch (caught) {
       error62 = errorMessage(caught);
     }
