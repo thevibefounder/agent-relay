@@ -4,7 +4,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { performance } from "node:perf_hooks";
 import {
-  chmodSync, closeSync, fstatSync, lstatSync, openSync, readFileSync,
+  closeSync, fstatSync, lstatSync, openSync, readFileSync,
   readSync, realpathSync, statSync
 } from "node:fs";
 import { join } from "node:path";
@@ -160,8 +160,15 @@ export function share(scope, openChannel) {
     }
     socket.on("readable", authenticate);
   });
-  listener.listen({ path: endpoint, backlog: 32 }, () => {
-    chmodSync(endpoint, 0o600);
-    idle();
-  });
+  // Bind owner-only. A later chmod would leave a 0700 socket that bridges and stale cleanup refuse.
+  // Unix listen binds synchronously on the main thread, so the narrow umask covers only this socket.
+  const mask = process.umask(0o177);
+  try {
+    listener.listen({ path: endpoint, backlog: 32 }, () => {
+      const st = lstatSync(endpoint);
+      if (st.uid === process.getuid() && st.isSocket() && (st.mode & 0o7777) === 0o600) return idle();
+      retiring = true;
+      listener.close();
+    });
+  } finally { process.umask(mask); }
 }

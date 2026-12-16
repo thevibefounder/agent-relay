@@ -6,6 +6,7 @@ from pathlib import Path
 import select
 import shutil
 import socket
+import stat
 import struct
 import subprocess as sp
 import tempfile
@@ -87,6 +88,8 @@ def test(folder, processes):
     launcher = shared / 'launch.py'
     bridge = shared / 'bridge'
     shutil.copyfile(ROUTER / 'dist/server.mjs', server)
+    # Socket mode must come from bind under umask 0177. A post-listen chmod reopens the 0700 window.
+    assert 'chmodSync(endpoint' not in server.read_text()
     shutil.copyfile(ROUTER / 'shared/launch.py', launcher)
     # Test-only bridge reports the PID of its established broker peer on stderr.
     source = (ROUTER / 'shared/bridge.c').read_text()
@@ -138,6 +141,11 @@ echo '{"result":"synthetic verdict","is_error":false}'
     first, second = start(), start()
     hello(first)
     broker = server_pid(endpoint)
+    # The test and launcher both run under umask 077. Cold startup only succeeds when the
+    # broker's listen callback sees an owner-only 0600 socket; nothing chmods it afterwards.
+    info = endpoint.lstat()
+    assert stat.S_ISSOCK(info.st_mode) and info.st_uid == os.getuid(), info
+    assert stat.S_IMODE(info.st_mode) == 0o600, oct(info.st_mode)
     hello(second)
     assert broker == server_pid(endpoint)
     assert peer_pid(first) == peer_pid(second) == broker

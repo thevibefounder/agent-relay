@@ -11,7 +11,6 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { performance } from "node:perf_hooks";
 import {
-  chmodSync,
   closeSync,
   fstatSync,
   lstatSync,
@@ -34651,10 +34650,17 @@ function share(scope2, openChannel2) {
     }
     socket.on("readable", authenticate);
   });
-  listener.listen({ path: endpoint, backlog: 32 }, () => {
-    chmodSync(endpoint, 384);
-    idle();
-  });
+  const mask = process.umask(127);
+  try {
+    listener.listen({ path: endpoint, backlog: 32 }, () => {
+      const st = lstatSync(endpoint);
+      if (st.uid === process.getuid() && st.isSocket() && (st.mode & 4095) === 384) return idle();
+      retiring = true;
+      listener.close();
+    });
+  } finally {
+    process.umask(mask);
+  }
 }
 
 // src/ancestry.mjs
@@ -34935,7 +34941,7 @@ async function verifyClaudeLogin(binary, cwd, options) {
 // src/server.mjs
 import { createHash as createHash7 } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { readFileSync as readFileSync7, accessSync, chmodSync as chmodSync3, constants as constants3, mkdtempSync as mkdtempSync2, rmSync as rmSync2, writeFileSync as writeFileSync6 } from "node:fs";
+import { readFileSync as readFileSync7, accessSync, chmodSync as chmodSync2, constants as constants3, mkdtempSync as mkdtempSync2, rmSync as rmSync2, writeFileSync as writeFileSync6 } from "node:fs";
 import { homedir as homedir2, tmpdir as tmpdir3 } from "node:os";
 import { delimiter, isAbsolute as isAbsolute4, join as join8, resolve as resolve2 } from "node:path";
 
@@ -35171,7 +35177,7 @@ import { join as join4 } from "node:path";
 // src/session-store.mjs
 import { createHash as createHash2 } from "node:crypto";
 import { randomUUID } from "node:crypto";
-import { chmodSync as chmodSync2, linkSync, lstatSync as lstatSync3, mkdirSync, readFileSync as readFileSync3, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, linkSync, lstatSync as lstatSync3, mkdirSync, readFileSync as readFileSync3, unlinkSync, writeFileSync } from "node:fs";
 import { join as join3 } from "node:path";
 function assertSessionBinding(directory, sessionId, identity) {
   validateSessionId(sessionId);
@@ -35204,7 +35210,7 @@ function recordSessionBinding(directory, sessionId, identity, { requireNew = fal
   try {
     writeFileSync(temporary, `${JSON.stringify(binding, null, 2)}
 `, { mode: 384, flag: "wx" });
-    chmodSync2(temporary, 384);
+    chmodSync(temporary, 384);
     linkSync(temporary, path);
   } catch (error62) {
     if (error62?.code !== "EEXIST") throw error62;
@@ -35229,7 +35235,7 @@ function ensureStore(directory) {
     } catch (mkdirError) {
       if (mkdirError?.code !== "EEXIST") throw mkdirError;
     }
-    if (created) chmodSync2(directory, 448);
+    if (created) chmodSync(directory, 448);
     validateStore(directory);
   }
 }
@@ -37087,7 +37093,7 @@ function processOptions(input2, signal, stdinText) {
 }
 async function withPromptFile(prompt, callback) {
   const directory = mkdtempSync2(join8(tmpdir3(), "agent-relay-prompt-"));
-  chmodSync3(directory, 448);
+  chmodSync2(directory, 448);
   const path = join8(directory, "prompt.txt");
   writeFileSync6(path, prompt, { mode: 384, flag: "wx" });
   try {
